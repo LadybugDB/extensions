@@ -53,6 +53,11 @@ struct LanceScanSharedState final : function::TableFuncSharedState {
         reader.openRange(0, UINT64_MAX);
     }
 
+    // Rewind for cached-plan reuse: TableFunctionCall::prepareForReuse() calls this before
+    // every re-execution, and the reader's stream is exhausted after the first execution.
+    // openRange() closes the old stream, so reopening the full range rewinds the scan.
+    void resetState() override { reader.openRange(0, UINT64_MAX); }
+
     std::mutex mtx;
     std::shared_ptr<LanceDataset> dataset;
     LanceReader reader;
