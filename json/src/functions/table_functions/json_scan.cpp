@@ -113,6 +113,14 @@ struct JSONScanSharedState : public TableFuncSharedState {
           populateErrorFunc(constructPopulateFunc()),
           sharedErrorHandler(JsonExtension::JSON_SCAN_FILE_IDX, &lock, populateErrorFunc) {}
 
+    // Rewind for cached-plan reuse: TableFunctionCall::prepareForReuse() calls this before
+    // every re-execution. Without it the exhausted reader serves no rows on reuse, and any
+    // error cached by the previous execution would fail the next one.
+    void resetState() override {
+        jsonReader->reset();
+        sharedErrorHandler.reset();
+    }
+
     processor::populate_func_t constructPopulateFunc() const {
         return [this](const processor::CopyFromFileError& error,
                    [[maybe_unused]] idx_t fileIdx) -> processor::PopulatedCopyFromError {

@@ -16,6 +16,7 @@ add_subdirectory(src/reader)
 add_subdirectory(src/type)
 add_subdirectory(src/common)
 add_subdirectory(src/main)
+add_subdirectory(test)
 
 build_extension_lib(${BUILD_STATIC_EXTENSION} "json")
 
