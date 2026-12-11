@@ -39,3 +39,44 @@ embeddings|_PK
 -STATEMENT CALL SHOW_TABLES() WHERE name CONTAINS 'e_hnsw_index' RETURN count(*);
 ---- 1
 0
+
+# Another connection's open write transaction makes the build's commit time out. The rollback does
+# not remove the index the build added to the node table; the next CREATE_VECTOR_INDEX replaces it.
+# The timeout applies to every case in this file. Skipped in memory, where a commit does not
+# checkpoint and so does not wait for other writers.
+-CASE CreateHNSWCommitTimesOut
+-SKIP_IN_MEM
+-LOAD_DYNAMIC_EXTENSION vector
+-CHECKPOINT_WAIT_TIMEOUT 10000
+-STATEMENT CREATE NODE TABLE embeddings (id int64, vec FLOAT[8], PRIMARY KEY (id));
+---- ok
+-STATEMENT CREATE NODE TABLE Other(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT COPY embeddings FROM "${LBUG_ROOT_DIRECTORY}/dataset/embeddings/embeddings-8-1k.csv" (deLim=',');
+---- ok
+-CREATE_CONNECTION conn2
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] CREATE (:Other {id: 1});
+---- ok
+-STATEMENT CALL CREATE_VECTOR_INDEX('embeddings', 'e_hnsw_index','vec', metric := 'l2');
+---- error(regex)
+Timeout waiting for other write transactions to finish before committing .*
+-STATEMENT [conn2] COMMIT;
+---- ok
+-STATEMENT CALL show_indexes() RETURN table_name, index_name;
+---- 2
+embeddings|_PK
+Other|_PK
+-STATEMENT CALL CREATE_VECTOR_INDEX('embeddings', 'e_hnsw_index','vec', metric := 'l2');
+---- ok
+-STATEMENT CREATE (t:embeddings {id: 1000, vec: [0.1521,0.3021,0.5366,0.2774,0.5593,0.5589,0.1365,0.8557]});
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT CALL QUERY_VECTOR_INDEX('embeddings', 'e_hnsw_index', [0.1521,0.3021,0.5366,0.2774,0.5593,0.5589,0.1365,0.8557], 3, efs := 500) RETURN node.id ORDER BY distance;
+-CHECK_ORDER
+---- 3
+1000
+333
+444
