@@ -236,3 +236,21 @@ Binder exception: Trying to delete from an index on table embeddings but its ext
 -STATEMENT ALTER TABLE embeddings DROP vec;
 ---- error
 Binder exception: Cannot drop property vec in table embeddings because it is used in one or more indexes. Please remove the associated indexes before attempting to drop this property.
+
+# Guard, also passes on earlier versions: a vector index named like the primary-key index is
+# refused and leaves that index in place.
+-CASE CreateIndexNamedLikePrimaryKeyIndex
+-LOAD_DYNAMIC_EXTENSION vector
+-STATEMENT CREATE NODE TABLE embeddings (id int64, vec FLOAT[8], PRIMARY KEY (id));
+---- ok
+-STATEMENT COPY embeddings FROM "${LBUG_ROOT_DIRECTORY}/dataset/embeddings/embeddings-8-1k.csv" (deLim=',');
+---- ok
+-STATEMENT CALL CREATE_VECTOR_INDEX('embeddings', '_PK', 'vec');
+---- error
+Runtime exception: Index with name _PK already exists.
+-STATEMENT CALL show_indexes() RETURN table_name, index_name;
+---- 1
+embeddings|_PK
+-STATEMENT CREATE (:embeddings {id: 333, vec: [0.1521,0.3021,0.5366,0.2774,0.5593,0.5589,0.1365,0.8557]});
+---- error(regex)
+.*duplicated primary key value 333.*
