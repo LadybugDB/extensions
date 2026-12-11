@@ -49,6 +49,7 @@ struct HNSWIndexUtils {
 
     static void validateAutoTransaction(const main::ClientContext& context,
         const std::string& funcName);
+    static void validateWritable(const main::ClientContext& context);
 
     static metric_func_t getMetricsFunction(MetricType metric, const common::LogicalType& type,
         QuantizationType quantization = QuantizationType::NONE);
