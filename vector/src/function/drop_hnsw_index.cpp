@@ -53,6 +53,12 @@ static std::unique_ptr<TableFuncBindData> bindFunc(main::ClientContext* context,
         auxInfo.config.quantization != QuantizationType::NONE);
 }
 
+static std::unique_ptr<TableFuncBindData> dropBindFunc(main::ClientContext* context,
+    const TableFuncBindInput* input) {
+    HNSWIndexUtils::validateWritable(*context);
+    return bindFunc(context, input);
+}
+
 static common::offset_t internalTableFunc(const TableFuncInput& input, TableFuncOutput&) {
     const auto& context = *input.context->clientContext;
     const auto bindData = input.bindData->constPtrCast<DropHNSWIndexBindData>();
@@ -114,7 +120,7 @@ function_set DropVectorIndexFunction::getFunctionSet() {
     std::vector inputTypes = {common::LogicalTypeID::STRING, common::LogicalTypeID::STRING};
     auto func = std::make_unique<TableFunction>(name, inputTypes);
     func->tableFunc = TableFunction::emptyTableFunc;
-    func->bindFunc = bindFunc;
+    func->bindFunc = dropBindFunc;
     func->initSharedStateFunc = SimpleTableFunc::initSharedState;
     func->initLocalStateFunc = TableFunction::initEmptyLocalState;
     func->rewriteFunc = dropHNSWIndexTables;

@@ -8,7 +8,9 @@
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
 #include "common/exception/binder.h"
+#include "common/exception/connection.h"
 #include "common/types/types.h"
+#include "main/client_context.h"
 #include "simsimd.h"
 #include "transaction/transaction_context.h"
 #include <format>
@@ -92,6 +94,15 @@ void HNSWIndexUtils::validateAutoTransaction(const main::ClientContext& context,
     if (!transaction::TransactionContext::Get(context)->isAutoTransaction()) {
         throw common::BinderException{
             std::format("{} is only supported in auto transaction mode.", funcName)};
+    }
+}
+
+void HNSWIndexUtils::validateWritable(const main::ClientContext& context) {
+    // A read-only database accepts BEGIN TRANSACTION and refuses the write that follows without
+    // ending that transaction, so a rewrite that starts with BEGIN is refused here.
+    if (!context.canExecuteWriteQuery()) {
+        throw common::ConnectionException(
+            "Cannot execute write operations in a read-only database!");
     }
 }
 

@@ -354,6 +354,7 @@ function_set InternalFinalizeHNSWIndexFunction::getFunctionSet() {
 static std::unique_ptr<TableFuncBindData> bindFunc(main::ClientContext* context,
     const TableFuncBindInput* input) {
     HNSWIndexUtils::validateAutoTransaction(*context, CreateVectorIndexFunction::name);
+    HNSWIndexUtils::validateWritable(*context);
     return createInMemHNSWBindFunc(context, input);
 }
 
