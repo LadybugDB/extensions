@@ -21,9 +21,9 @@ using namespace lbug::common;
 using namespace lbug::main;
 using namespace lbug::function;
 
-static std::unique_ptr<TableFuncBindData> bindFunc(ClientContext* context,
+// Also binds _DROP_FTS_INDEX, which runs inside the transaction DROP_FTS_INDEX opens.
+static std::unique_ptr<TableFuncBindData> internalBindFunc(ClientContext* context,
     const TableFuncBindInput* input) {
-    FTSIndexUtils::validateAutoTransaction(*context, DropFTSFunction::name);
     auto indexName = input->getLiteralVal<std::string>(1);
     const auto tableEntry = FTSIndexUtils::bindNodeTable(*context,
         input->getLiteralVal<std::string>(0), indexName, FTSIndexUtils::IndexOperation::DROP);
@@ -31,17 +31,23 @@ static std::unique_ptr<TableFuncBindData> bindFunc(ClientContext* context,
         binder::expression_vector{});
 }
 
+static std::unique_ptr<TableFuncBindData> bindFunc(ClientContext* context,
+    const TableFuncBindInput* input) {
+    FTSIndexUtils::validateAutoTransaction(*context, DropFTSFunction::name);
+    FTSIndexUtils::validateWritable(*context);
+    return internalBindFunc(context, input);
+}
+
 std::string dropFTSIndexQuery(ClientContext& context, const TableFuncBindData& bindData) {
     context.setUseInternalCatalogEntry(true /* useInternalCatalogEntry */);
     auto ftsBindData = bindData.constPtrCast<FTSBindData>();
     auto catalog = catalog::Catalog::Get(context);
     auto transaction = transaction::Transaction::Get(context);
-    auto query = std::format("CALL _DROP_FTS_INDEX('{}', '{}');",
-        FTSUtils::escapeCypherString(ftsBindData->tableName),
-        FTSUtils::escapeCypherString(ftsBindData->indexName));
-    // Drop the rel table before the node tables it references. IF EXISTS keeps a
-    // previously-interrupted DROP retryable: _DROP_FTS_INDEX above removes the catalog
-    // index entry first, so a retry can no longer rely on the entry being present.
+    // One transaction, so a step that fails rolls back the steps before it, e.g. a DROP TABLE
+    // refused because another transaction has uncommitted inserts into that table.
+    std::string query = "BEGIN TRANSACTION;";
+    // Drop the rel table before the node tables it references. IF EXISTS so that an index whose
+    // tables are partly missing can still be dropped.
     query += std::format("DROP TABLE IF EXISTS {};",
         StringUtils::quoteIdentifier(
             FTSUtils::getAppearsInTableName(ftsBindData->tableID, ftsBindData->indexName)));
@@ -65,6 +71,12 @@ std::string dropFTSIndexQuery(ClientContext& context, const TableFuncBindData& b
     }
     query +=
         FTSUtils::dropTokenizeMacroQuery(context, ftsBindData->tableID, ftsBindData->indexName);
+    // Last, because a rollback restores the catalog entry but not the index this removes from the
+    // node table. Only a failure of the COMMIT itself can still separate the two.
+    query += std::format("CALL _DROP_FTS_INDEX('{}', '{}');",
+        FTSUtils::escapeCypherString(ftsBindData->tableName),
+        FTSUtils::escapeCypherString(ftsBindData->indexName));
+    query += "COMMIT;";
     query += std::format("RETURN 'Index {} has been dropped.' as result;",
         FTSUtils::escapeCypherString(ftsBindData->indexName));
     return query;
@@ -88,7 +100,7 @@ function_set InternalDropFTSFunction::getFunctionSet() {
     auto func = std::make_unique<TableFunction>(name,
         std::vector{LogicalTypeID::STRING, LogicalTypeID::STRING});
     func->tableFunc = internalTableFunc;
-    func->bindFunc = bindFunc;
+    func->bindFunc = internalBindFunc;
     func->initSharedStateFunc = SimpleTableFunc::initSharedState;
     func->initLocalStateFunc = TableFunction::initEmptyLocalState;
     func->canParallelFunc = [] { return false; };

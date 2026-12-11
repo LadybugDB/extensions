@@ -26,6 +26,8 @@ struct FTSIndexUtils {
 
     static void validateAutoTransaction(const main::ClientContext& context,
         const std::string& funcName);
+
+    static void validateWritable(const main::ClientContext& context);
 };
 
 } // namespace fts_extension
