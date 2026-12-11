@@ -1,0 +1,162 @@
+-DATASET CSV fts-basic
+
+--
+
+# Another connection's open write transaction makes the build's commit time out; the build rolls
+# back whole and leaves the table writable. The timeout applies to every case in this file. Skipped
+# in memory, where a commit does not checkpoint and so does not wait for other writers.
+-CASE CreateFTSCommitTimesOut
+-SKIP_IN_MEM
+-LOAD_DYNAMIC_EXTENSION fts
+-CHECKPOINT_WAIT_TIMEOUT 10000
+-STATEMENT CREATE NODE TABLE Other(id INT64 PRIMARY KEY);
+---- ok
+-CREATE_CONNECTION conn2
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] CREATE (:Other {id: 1});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Book', 'book_index', ['abstract', 'author', 'title']);
+---- error(regex)
+Timeout waiting for other write transactions to finish before committing a transaction that runs COPY FROM or CREATE INDEX[\s\S]*
+-STATEMENT [conn2] COMMIT;
+---- ok
+-STATEMENT CALL SHOW_MACROS() RETURN name;
+---- 0
+-STATEMENT CALL enable_internal_catalog=true;
+---- ok
+-STATEMENT CALL SHOW_TABLES() WHERE name CONTAINS 'book_index' RETURN count(*);
+---- 1
+0
+-STATEMENT CALL enable_internal_catalog=false;
+---- ok
+-STATEMENT CREATE (:Book {title: 'Quantum Leaps', author: 'Ann Lee', abstract: 'More quantum.'});
+---- ok
+-STATEMENT MATCH (b:Book) WHERE b.title = 'The Quantum World' DELETE b;
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Book', 'book_index', ['abstract', 'author', 'title']);
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Book', 'book_index', 'quantum') RETURN node.title;
+---- 1
+Quantum Leaps
+
+# A DROP refused because another connection has uncommitted inserts into the indexed table leaves
+# the index whole, so it can be dropped once they commit.
+-CASE DropFTSWhileOtherConnectionInserts
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CALL CREATE_FTS_INDEX('Book', 'book_index', ['abstract', 'author', 'title']);
+---- ok
+-CREATE_CONNECTION conn2
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] CREATE (:Book {title: 'Quantum Leaps', author: 'Ann Lee', abstract: 'More quantum.'});
+---- ok
+-STATEMENT CALL DROP_FTS_INDEX('Book', 'book_index');
+---- error(regex)
+Catalog exception: Write-write conflict on dropping table 0_book_index_appears_in: another transaction has uncommitted inserts into it\.
+-STATEMENT [conn2] COMMIT;
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Book', 'book_index', 'quantum') RETURN node.title;
+---- 2
+Quantum Leaps
+The Quantum World
+-STATEMENT CALL DROP_FTS_INDEX('Book', 'book_index');
+---- 1
+Index book_index has been dropped.
+-STATEMENT CALL CREATE_FTS_INDEX('Book', 'book_index', ['abstract', 'author', 'title']);
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Book', 'book_index', 'quantum') RETURN node.title;
+---- 2
+Quantum Leaps
+The Quantum World
+
+# The DROP is refused on the terms table after it dropped the tables before it; it rolls back those
+# drops too.
+-CASE DropFTSRefusedOnTermsTable
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CALL CREATE_FTS_INDEX('Book', 'book_index', ['abstract', 'author', 'title']);
+---- ok
+-CREATE_CONNECTION conn2
+-STATEMENT [conn2] CALL enable_internal_catalog=true;
+---- ok
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] CREATE (:`0_book_index_terms` {term: 'zzz', df: 1});
+---- ok
+-STATEMENT CALL DROP_FTS_INDEX('Book', 'book_index');
+---- error(regex)
+Catalog exception: Write-write conflict on dropping table 0_book_index_terms: another transaction has uncommitted inserts into it\.
+-STATEMENT CALL QUERY_FTS_INDEX('Book', 'book_index', 'quantum') RETURN node.title;
+---- 1
+The Quantum World
+-STATEMENT [conn2] ROLLBACK;
+---- ok
+-STATEMENT CALL DROP_FTS_INDEX('Book', 'book_index');
+---- 1
+Index book_index has been dropped.
+-STATEMENT CALL enable_internal_catalog=true;
+---- ok
+-STATEMENT CALL SHOW_TABLES() WHERE name CONTAINS 'book_index' RETURN count(*);
+---- 1
+0
+
+# Guard, also passes on earlier versions: with one writer at a time, a CREATE started while another
+# connection is writing is refused before its first step.
+-CASE CreateFTSRefusedByOtherWriter
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CALL enable_multi_writes=false;
+---- ok
+-CREATE_CONNECTION conn2
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] CREATE (:Book {title: 'Quantum Leaps', author: 'Ann Lee', abstract: 'More quantum.'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Book', 'book_index', ['abstract', 'author', 'title']);
+---- error
+Cannot start a new write transaction in the system. Only one write transaction at a time is allowed in the system.
+-STATEMENT CALL SHOW_MACROS() RETURN name;
+---- 0
+-STATEMENT COMMIT;
+---- error
+No active transaction for COMMIT.
+-STATEMENT [conn2] COMMIT;
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Book', 'book_index', ['abstract', 'author', 'title']);
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Book', 'book_index', 'quantum') RETURN node.title;
+---- 2
+Quantum Leaps
+The Quantum World
+
+# Guard, also passes on earlier versions: with one writer at a time, a DROP refused because another
+# connection is writing leaves the index usable.
+-CASE DropFTSRefusedByOtherWriter
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CALL enable_multi_writes=false;
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Book', 'book_index', ['abstract', 'author', 'title']);
+---- ok
+-CREATE_CONNECTION conn2
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] CREATE (:Book {title: 'Quantum Leaps', author: 'Ann Lee', abstract: 'More quantum.'});
+---- ok
+-STATEMENT CALL DROP_FTS_INDEX('Book', 'book_index');
+---- error
+Cannot start a new write transaction in the system. Only one write transaction at a time is allowed in the system.
+-STATEMENT COMMIT;
+---- error
+No active transaction for COMMIT.
+-STATEMENT [conn2] COMMIT;
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Book', 'book_index', 'quantum') RETURN node.title;
+---- 2
+Quantum Leaps
+The Quantum World
+-STATEMENT CALL DROP_FTS_INDEX('Book', 'book_index');
+---- 1
+Index book_index has been dropped.
+-STATEMENT CALL SHOW_MACROS() RETURN name;
+---- 0

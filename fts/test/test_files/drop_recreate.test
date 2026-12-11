@@ -86,6 +86,37 @@ Index idx has been dropped.
 ---- 1
 1
 
+# A CREATE_FTS_INDEX that fails or dies in its last step leaves the index's tables behind; the next
+# CREATE_FTS_INDEX of the same name replaces them. Doc is table 1, so they are named 1_idx_*.
+-CASE LeftoverTablesAreReplaced
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, body: 'order shipped'});
+---- ok
+-STATEMENT CALL SHOW_TABLES() WHERE name = 'Doc' RETURN id;
+---- 1
+1
+-STATEMENT CALL enable_internal_catalog=true;
+---- ok
+-STATEMENT CREATE NODE TABLE `1_idx_docs`(docID INT64, len UINT64, PRIMARY KEY(docID));
+---- ok
+-STATEMENT CREATE NODE TABLE `1_idx_terms`(term STRING, df UINT64, PRIMARY KEY(term));
+---- ok
+-STATEMENT CREATE REL TABLE `1_idx_appears_in`(FROM `1_idx_terms` TO `1_idx_docs`, tf UINT64);
+---- ok
+-STATEMENT CALL enable_internal_catalog=false;
+---- ok
+-STATEMENT CALL SHOW_TABLES() RETURN name;
+---- 2
+Doc
+person
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'idx', ['body']);
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'idx', 'shipped') RETURN node.id;
+---- 1
+1
+
 # A drop replayed from the WAL removes the macro and stopwords copy too.
 -CASE RecreateAfterDropReplay
 -SKIP_IN_MEM
