@@ -32,6 +32,33 @@ Learning Machines
 ---- error
 Binder exception: CREATE_FTS_INDEX is only supported in auto transaction mode.
 
+# The stopwords copy fails after the tokenize macro and the stopwords table were created; the CREATE
+# rolls them back and leaves the connection in auto-commit mode.
+-CASE CreateFTSFailedStepRollsBack
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT COPY (UNWIND ['quantum', 'quantum'] AS w RETURN w) TO '${LBUG_EXPORT_DB_DIRECTORY}_dup_stopwords.csv' (header=false);
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Book', 'book_index', ['abstract'], stopWords := '${LBUG_EXPORT_DB_DIRECTORY}_dup_stopwords.csv');
+---- error(regex)
+Copy exception: Found duplicated primary key value quantum[\s\S]*
+-STATEMENT CALL SHOW_MACROS() RETURN name;
+---- 0
+-STATEMENT CALL enable_internal_catalog=true;
+---- ok
+-STATEMENT CALL SHOW_TABLES() WHERE name CONTAINS 'book_index' RETURN count(*);
+---- 1
+0
+-STATEMENT CALL enable_internal_catalog=false;
+---- ok
+-STATEMENT COMMIT;
+---- error
+No active transaction for COMMIT.
+-STATEMENT CALL CREATE_FTS_INDEX('Book', 'book_index', ['abstract']);
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Book', 'book_index', 'quantum') RETURN node.title;
+---- 1
+The Quantum World
+
 -CASE DropFTSCommitRecovery
 -SKIP_IN_MEM
 -LOAD_DYNAMIC_EXTENSION fts

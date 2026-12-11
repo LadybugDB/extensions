@@ -31,6 +31,7 @@ TEST_F(ApiTest, ReadOnlyDBTest) {
 #endif
     ASSERT_STREQ("Connection exception: Cannot execute write operations in a read-only database!",
         conn->query("CALL CREATE_FTS_INDEX('doc', 'docIdx1', ['NAME'])")->toString().c_str());
+    ASSERT_STREQ("No active transaction for COMMIT.", conn->query("COMMIT")->toString().c_str());
     ASSERT_STREQ("Connection exception: Cannot execute write operations in a read-only database!",
         conn->query("CALL DROP_FTS_INDEX('doc', 'docIdx')")->toString().c_str());
     ASSERT_STREQ("No active transaction for COMMIT.", conn->query("COMMIT")->toString().c_str());
