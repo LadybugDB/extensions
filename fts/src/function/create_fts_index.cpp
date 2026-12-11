@@ -194,6 +194,7 @@ static std::string dropResidueStatements(ClientContext& context, table_id_t tabl
 static std::unique_ptr<TableFuncBindData> bindFunc(ClientContext* context,
     const TableFuncBindInput* input) {
     FTSIndexUtils::validateAutoTransaction(*context, CreateFTSFunction::name);
+    FTSIndexUtils::validateWritable(*context);
     auto indexName = input->getLiteralVal<std::string>(1);
     auto nodeTableEntry = FTSIndexUtils::bindNodeTable(*context,
         input->getLiteralVal<std::string>(0), indexName, FTSIndexUtils::IndexOperation::CREATE);
@@ -246,9 +247,10 @@ std::string createFTSIndexQuery(ClientContext& context, const TableFuncBindData&
     auto tableID = ftsBindData->tableID;
     auto indexName = ftsBindData->indexName;
     context.setUseInternalCatalogEntry(true /* useInternalCatalogEntry */);
-    // TODO(Ziyi): Copy statement can't be wrapped in manual transaction, so we can't wrap all
-    // statements in a single transaction there.
-    std::string query = "";
+    // The build runs in one transaction, so a step that fails rolls back the steps before it.
+    // _CREATE_FTS_INDEX runs after the commit because a rollback would not remove the index it
+    // adds to the node table.
+    std::string query = "BEGIN TRANSACTION;";
     // Self-heal schema-confirmed residue from an interrupted CREATE/DROP before rebuilding.
     // Save/restore the internal-catalog flag: dropResidueStatements throws on user-table
     // collisions, and ClientContext only resets the flag on the success path, so
@@ -338,6 +340,7 @@ std::string createFTSIndexQuery(ClientContext& context, const TableFuncBindData&
 
     // Drop the intermediate terms_in_doc table.
     query += std::format("DROP TABLE {};", StringUtils::quoteIdentifier(appearsInfoTableName));
+    query += "COMMIT;";
     std::string properties = "[";
     for (auto i = 0u; i < ftsBindData->propertyIDs.size(); i++) {
         auto propertyName = tableEntry->getProperty(ftsBindData->propertyIDs[i]).getName();

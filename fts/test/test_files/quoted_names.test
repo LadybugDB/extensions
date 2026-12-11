@@ -103,9 +103,9 @@ Index it`s has been created.
 ---- 1
 Index it`s has been dropped.
 
-# A CREATE that fails after building part of an index whose name contains a backtick leaves its
-# macro and build table behind; the next CREATE drops them.
--CASE BacktickNameLeftovers
+# A CREATE that fails after creating the tokenize macro of an index whose name contains a backtick
+# leaves no macro behind.
+-CASE BacktickNameFailedCreate
 -LOAD_DYNAMIC_EXTENSION fts
 -STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
 ---- ok
@@ -114,6 +114,32 @@ Index it`s has been dropped.
 -STATEMENT CALL CREATE_FTS_INDEX('Doc', 'it`s', ['body'], tokenizer := 'jieba', jieba_dict_dir := '/nonexistent');
 ---- error(regex)
 Binder exception: Cannot locate the jieba dictionary\.[\s\S]*
+-STATEMENT CALL SHOW_MACROS() RETURN name;
+---- 0
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'it`s', ['body']);
+---- 1
+Index it`s has been created.
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'it`s', 'shipped') RETURN node.id;
+---- 1
+1
+
+# Guard, also passes on earlier versions: a CREATE refused or killed in its last step leaves the
+# tokenize macro and the index's tables behind; the next CREATE replaces them, also when the index
+# name contains a backtick. Doc is table 1.
+-CASE BacktickNameLeftoverMacro
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, body: 'order shipped'});
+---- ok
+-STATEMENT CALL enable_internal_catalog=true;
+---- ok
+-STATEMENT CREATE NODE TABLE `1_it``s_docs`(docID INT64, len UINT64, PRIMARY KEY(docID));
+---- ok
+-STATEMENT CALL enable_internal_catalog=false;
+---- ok
+-STATEMENT CREATE MACRO `1_it``s_tokenize`(query) AS TOKENIZE(lower(CAST(query as STRING)), 'jieba', '/nonexistent');
+---- ok
 -STATEMENT CALL SHOW_MACROS() RETURN name, definition CONTAINS 'jieba';
 ---- 1
 1_IT`S_TOKENIZE|True
