@@ -78,14 +78,14 @@ static std::string dropHNSWIndexTables(main::ClientContext& context,
         return "";
     }
     std::string query = "";
+    // A statement in auto transaction mode has an active transaction of its own, so the mode
+    // tells whether the caller opened one.
     const auto requireNewTransaction =
-        !transaction::TransactionContext::Get(context)->hasActiveTransaction();
+        transaction::TransactionContext::Get(context)->isAutoTransaction();
     if (requireNewTransaction) {
         query += "BEGIN TRANSACTION;";
     }
     auto nodeTableID = dropHNSWIndexBindData->tableEntry->getTableID();
-    query += std::format("CALL _DROP_HNSW_INDEX('{}', '{}');",
-        dropHNSWIndexBindData->tableEntry->getName(), dropHNSWIndexBindData->indexName);
     query += std::format("DROP TABLE {};",
         HNSWIndexUtils::getUpperGraphTableName(nodeTableID, dropHNSWIndexBindData->indexName));
     query += std::format("DROP TABLE {};",
@@ -95,6 +95,11 @@ static std::string dropHNSWIndexTables(main::ClientContext& context,
             HNSWIndexUtils::getQuantizedEmbeddingsTableName(nodeTableID,
                 dropHNSWIndexBindData->indexName));
     }
+    // Last, because a rollback does not put back the index it removes from the node table: a
+    // DROP TABLE above can fail, e.g. while another transaction has uncommitted inserts into
+    // that table.
+    query += std::format("CALL _DROP_HNSW_INDEX('{}', '{}');",
+        dropHNSWIndexBindData->tableEntry->getName(), dropHNSWIndexBindData->indexName);
     if (requireNewTransaction) {
         query += "COMMIT;";
     }

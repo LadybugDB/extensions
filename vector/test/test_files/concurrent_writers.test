@@ -1,0 +1,41 @@
+-DATASET CSV empty
+--
+
+# A DROP TABLE refused by another connection's uncommitted insert rolls the whole drop back and
+# keeps the index usable.
+-CASE DropHNSWRefusedOnLowerTable
+-LOAD_DYNAMIC_EXTENSION vector
+-STATEMENT CREATE NODE TABLE embeddings (id int64, vec FLOAT[8], PRIMARY KEY (id));
+---- ok
+-STATEMENT COPY embeddings FROM "${LBUG_ROOT_DIRECTORY}/dataset/embeddings/embeddings-8-1k.csv" (deLim=',');
+---- ok
+-STATEMENT CALL CREATE_VECTOR_INDEX('embeddings', 'e_hnsw_index','vec', metric := 'l2');
+---- ok
+-CREATE_CONNECTION conn2
+-STATEMENT [conn2] CALL enable_internal_catalog=true;
+---- ok
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] MATCH (a:embeddings {id: 333}), (b:embeddings {id: 444}) CREATE (a)-[:`_0_e_hnsw_index_LOWER`]->(b);
+---- ok
+-STATEMENT CALL DROP_VECTOR_INDEX('embeddings', 'e_hnsw_index');
+---- error
+Catalog exception: Write-write conflict on dropping table _0_e_hnsw_index_LOWER: another transaction has uncommitted inserts into it.
+-STATEMENT CALL QUERY_VECTOR_INDEX('embeddings', 'e_hnsw_index', [0.1521,0.3021,0.5366,0.2774,0.5593,0.5589,0.1365,0.8557], 3, efs := 500) RETURN node.id ORDER BY distance;
+-CHECK_ORDER
+---- 3
+333
+444
+133
+-STATEMENT [conn2] ROLLBACK;
+---- ok
+-STATEMENT CALL DROP_VECTOR_INDEX('embeddings', 'e_hnsw_index');
+---- ok
+-STATEMENT CALL show_indexes() RETURN table_name, index_name;
+---- 1
+embeddings|_PK
+-STATEMENT CALL enable_internal_catalog=true;
+---- ok
+-STATEMENT CALL SHOW_TABLES() WHERE name CONTAINS 'e_hnsw_index' RETURN count(*);
+---- 1
+0
