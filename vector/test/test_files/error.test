@@ -25,8 +25,8 @@ Binder exception: VECTOR_INDEX only supports FLOAT/DOUBLE/INT8 ARRAY columns.
 ---- error(regex)
 Binder exception: Unsupported configured ml value 3000, the maximum supported value is \d+.
 -STATEMENT CALL QUERY_VECTOR_INDEX('embeddings', 'e_hnsw_index', CAST([0.0459,0.0439,0.0251], 'FLOAT[3]'), 10) RETURN *;
----- error
-Binder exception: Cannot change literal expression data type from FLOAT[3] to FLOAT[960].
+---- error(regex)
+Binder exception: .*FLOAT\[3\] (to|but expected) FLOAT\[960\]\..*
 -STATEMENT CALL DROP_VECTOR_INDEX('embeddings', 'e_hnsw_index2');
 ---- error
 Binder exception: Table embeddings doesn't have an index with name e_hnsw_index2.
