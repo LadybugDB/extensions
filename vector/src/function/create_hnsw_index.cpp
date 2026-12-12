@@ -308,6 +308,12 @@ static void finalizeHNSWTableFinalizeFunc(const ExecutionContext* context,
     auto onDiskIndex = std::make_unique<OnDiskHNSWIndex>(context->clientContext, indexInfo,
         std::move(storageInfo), bindData->config.copy());
     auto nodeTable = storageManager->getTable(nodeTableID)->ptrCast<storage::NodeTable>();
+    // The catalog entry created above rules out a live index of this name, so an HNSW index
+    // still on the table was left by a CREATE_VECTOR_INDEX that rolled back after adding it.
+    if (const auto holder = nodeTable->getIndexHolder(bindData->indexName);
+        holder.has_value() && holder->get().getIndexInfo().indexType == hnswIndexType.typeName) {
+        nodeTable->dropIndex(bindData->indexName);
+    }
     nodeTable->addIndex(std::move(onDiskIndex));
     if (bindData->config.quantization != QuantizationType::NONE) {
         DASSERT(quantizedEmbeddingsTable != nullptr);
@@ -354,6 +360,7 @@ function_set InternalFinalizeHNSWIndexFunction::getFunctionSet() {
 static std::unique_ptr<TableFuncBindData> bindFunc(main::ClientContext* context,
     const TableFuncBindInput* input) {
     HNSWIndexUtils::validateAutoTransaction(*context, CreateVectorIndexFunction::name);
+    HNSWIndexUtils::validateWritable(*context);
     return createInMemHNSWBindFunc(context, input);
 }
 

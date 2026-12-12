@@ -53,6 +53,12 @@ static std::unique_ptr<TableFuncBindData> bindFunc(main::ClientContext* context,
         auxInfo.config.quantization != QuantizationType::NONE);
 }
 
+static std::unique_ptr<TableFuncBindData> dropBindFunc(main::ClientContext* context,
+    const TableFuncBindInput* input) {
+    HNSWIndexUtils::validateWritable(*context);
+    return bindFunc(context, input);
+}
+
 static common::offset_t internalTableFunc(const TableFuncInput& input, TableFuncOutput&) {
     const auto& context = *input.context->clientContext;
     const auto bindData = input.bindData->constPtrCast<DropHNSWIndexBindData>();
@@ -72,14 +78,14 @@ static std::string dropHNSWIndexTables(main::ClientContext& context,
         return "";
     }
     std::string query = "";
+    // A statement in auto transaction mode has an active transaction of its own, so the mode
+    // tells whether the caller opened one.
     const auto requireNewTransaction =
-        !transaction::TransactionContext::Get(context)->hasActiveTransaction();
+        transaction::TransactionContext::Get(context)->isAutoTransaction();
     if (requireNewTransaction) {
         query += "BEGIN TRANSACTION;";
     }
     auto nodeTableID = dropHNSWIndexBindData->tableEntry->getTableID();
-    query += std::format("CALL _DROP_HNSW_INDEX('{}', '{}');",
-        dropHNSWIndexBindData->tableEntry->getName(), dropHNSWIndexBindData->indexName);
     query += std::format("DROP TABLE {};",
         HNSWIndexUtils::getUpperGraphTableName(nodeTableID, dropHNSWIndexBindData->indexName));
     query += std::format("DROP TABLE {};",
@@ -89,6 +95,11 @@ static std::string dropHNSWIndexTables(main::ClientContext& context,
             HNSWIndexUtils::getQuantizedEmbeddingsTableName(nodeTableID,
                 dropHNSWIndexBindData->indexName));
     }
+    // Last, because a rollback does not put back the index it removes from the node table: a
+    // DROP TABLE above can fail, e.g. while another transaction has uncommitted inserts into
+    // that table.
+    query += std::format("CALL _DROP_HNSW_INDEX('{}', '{}');",
+        dropHNSWIndexBindData->tableEntry->getName(), dropHNSWIndexBindData->indexName);
     if (requireNewTransaction) {
         query += "COMMIT;";
     }
@@ -114,7 +125,7 @@ function_set DropVectorIndexFunction::getFunctionSet() {
     std::vector inputTypes = {common::LogicalTypeID::STRING, common::LogicalTypeID::STRING};
     auto func = std::make_unique<TableFunction>(name, inputTypes);
     func->tableFunc = TableFunction::emptyTableFunc;
-    func->bindFunc = bindFunc;
+    func->bindFunc = dropBindFunc;
     func->initSharedStateFunc = SimpleTableFunc::initSharedState;
     func->initLocalStateFunc = TableFunction::initEmptyLocalState;
     func->rewriteFunc = dropHNSWIndexTables;
