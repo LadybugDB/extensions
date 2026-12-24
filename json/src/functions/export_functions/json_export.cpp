@@ -79,11 +79,13 @@ static void combineFunc(ExportFuncSharedState& sharedState, ExportFuncLocalState
 
 static void finalizeFunc(ExportFuncSharedState& sharedState) {
     auto& jsonSharedState = sharedState.cast<ExportJSONSharedState>();
+    // Moved out: a cached plan reuses the shared state, so its next execution must find no rows.
+    const auto jsonValues = std::move(jsonSharedState.jsonValues);
     BufferWriter serializer;
     serializer.writeBufferData("[\n");
-    for (auto& i : jsonSharedState.jsonValues) {
+    for (auto& i : jsonValues) {
         serializer.writeBufferData(i);
-        if (&i == &jsonSharedState.jsonValues.back()) {
+        if (&i == &jsonValues.back()) {
             serializer.writeBufferData("\n");
         } else {
             serializer.writeBufferData(",\n");

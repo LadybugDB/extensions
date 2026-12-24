@@ -65,5 +65,30 @@ TEST_F(JsonScanPrepareTest, JsonScanRepeatedPreparedExecution153) {
     }
 }
 
+// Regression test for https://github.com/LadybugDB/extensions/issues/163: a re-executed export
+// wrote the rows of the earlier executions as well.
+TEST_F(JsonScanPrepareTest, JsonExportRepeatedPreparedExecution163) {
+#ifndef __STATIC_LINK_EXTENSION_TEST__
+    ASSERT_TRUE(conn->query(std::format("LOAD EXTENSION '{}'",
+                                TestHelper::appendLbugRootPath(
+                                    "extension/json/build/libjson.lbug_extension")))
+                    ->isSuccess());
+#endif
+    const auto jsonPath = TestHelper::getTempDir("jsonexport163") + "/export.json";
+    auto prepared = conn->prepare(std::format(
+        "COPY (UNWIND [1, 2, 3] AS id WITH id WHERE id >= $x RETURN id) TO '{}'", jsonPath));
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+    auto exportFrom = [&](int64_t x) {
+        auto result = conn->execute(prepared.get(), std::make_pair(std::string("x"), x));
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        std::ifstream in(jsonPath);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    const std::string allRows = "[\n{\"id\":1},\n{\"id\":2},\n{\"id\":3}\n]\n";
+    EXPECT_EQ(allRows, exportFrom(1));
+    EXPECT_EQ(allRows, exportFrom(1));
+    EXPECT_EQ("[\n{\"id\":3}\n]\n", exportFrom(3));
+}
+
 } // namespace testing
 } // namespace lbug
