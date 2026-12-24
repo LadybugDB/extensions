@@ -96,12 +96,18 @@ struct SqliteScanBindData : function::TableFuncBindData {
 };
 
 struct SqliteScanSharedState final : function::TableFuncSharedState {
+    const SqliteConnector& connector;
+    std::string sql;
     SqliteQueryResult queryResult;
-    uint64_t currentOffset;
+    uint64_t currentOffset = 0;
 
-    explicit SqliteScanSharedState(SqliteQueryResult queryResult)
-        : TableFuncSharedState{queryResult.numRows}, queryResult{std::move(queryResult)},
-          currentOffset{0} {}
+    SqliteScanSharedState(const SqliteConnector& connector, std::string sql)
+        : connector{connector}, sql{std::move(sql)} {
+        resetState();
+    }
+
+    // A cached plan reads the source again, which may have changed since the last execution.
+    void resetState() override;
 };
 
 function::TableFunction getScanFunction(std::shared_ptr<SqliteTableScanInfo> scanInfo);

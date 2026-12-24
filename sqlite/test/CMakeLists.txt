@@ -15,4 +15,8 @@ if (${BUILD_EXTENSION_TESTS})
     target_include_directories(sqlite_sync_api_test PRIVATE
         ${PROJECT_SOURCE_DIR}/extension/sqlite/third_party/sqlite)
     target_link_libraries(sqlite_sync_api_test PRIVATE sqlite3_vendor)
+    add_lbug_test(sqlite_scan_prepare_test sqlite_scan_prepare_test.cpp)
+    target_include_directories(sqlite_scan_prepare_test PRIVATE
+        ${PROJECT_SOURCE_DIR}/extension/sqlite/third_party/sqlite)
+    target_link_libraries(sqlite_scan_prepare_test PRIVATE sqlite3_vendor)
 endif ()

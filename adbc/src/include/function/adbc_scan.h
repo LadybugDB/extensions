@@ -46,9 +46,16 @@ struct ADBCScanBindData final : function::TableFuncBindData {
 };
 
 struct ADBCScanSharedState final : function::TableFuncSharedState {
-    explicit ADBCScanSharedState(std::unique_ptr<ADBCQueryResult> queryResult)
-        : queryResult{std::move(queryResult)} {}
+    ADBCScanSharedState(std::shared_ptr<ADBCTableScanInfo> scanInfo, std::string sql)
+        : scanInfo{std::move(scanInfo)}, sql{std::move(sql)} {
+        resetState();
+    }
 
+    // A cached plan reads the source again, which may have changed since the last execution.
+    void resetState() override;
+
+    std::shared_ptr<ADBCTableScanInfo> scanInfo;
+    std::string sql;
     std::unique_ptr<ADBCQueryResult> queryResult;
 };
 

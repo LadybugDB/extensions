@@ -60,6 +60,12 @@ std::string ADBCScanBindData::getSQL() const {
     return sql;
 }
 
+void ADBCScanSharedState::resetState() {
+    queryResult.reset();
+    queryResult =
+        scanInfo->connector.executeQuery(sql, scanInfo->columnNames, scanInfo->columnTypes);
+}
+
 struct ADBCScanFunction {
     static constexpr char NAME[] = "adbc_scan";
 
@@ -82,8 +88,7 @@ struct ADBCScanLocalState final : function::TableFuncLocalState {
 std::unique_ptr<function::TableFuncSharedState> ADBCScanFunction::initSharedState(
     const function::TableFuncInitSharedStateInput& input) {
     auto bindData = input.bindData->constPtrCast<ADBCScanBindData>();
-    return std::make_unique<ADBCScanSharedState>(bindData->scanInfo->connector.executeQuery(
-        bindData->getSQL(), bindData->scanInfo->columnNames, bindData->scanInfo->columnTypes));
+    return std::make_unique<ADBCScanSharedState>(bindData->scanInfo, bindData->getSQL());
 }
 
 common::offset_t ADBCScanFunction::tableFunc(const function::TableFuncInput& input,

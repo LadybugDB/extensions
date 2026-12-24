@@ -40,8 +40,10 @@ static std::unique_ptr<TableFuncBindData> bindFunc(main::ClientContext* context,
 std::unique_ptr<TableFuncSharedState> initDeltaScanSharedState(
     const TableFuncInitSharedStateInput& input) {
     auto deltaScanBindData = input.bindData->constPtrCast<DeltaScanBindData>();
-    auto queryResult = deltaScanBindData->connector->executeQuery(deltaScanBindData->query);
-    return std::make_unique<duckdb_extension::DuckDBScanSharedState>(std::move(queryResult));
+    return std::make_unique<duckdb_extension::DuckDBScanSharedState>(
+        [connector = deltaScanBindData->connector, query = deltaScanBindData->query] {
+            return connector->executeQuery(query);
+        });
 }
 
 offset_t tableFunc(const TableFuncInput& input, TableFuncOutput& output) {
