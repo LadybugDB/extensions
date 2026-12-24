@@ -80,8 +80,15 @@ std::string DuckDBScanBindData::getDescription() const {
     return getSQL();
 }
 
-DuckDBScanSharedState::DuckDBScanSharedState(std::shared_ptr<duckdb::QueryResult> queryResult)
-    : function::TableFuncSharedState{queryResult->RowCount()}, queryResult{std::move(queryResult)} {
+DuckDBScanSharedState::DuckDBScanSharedState(execute_query_t executeQuery)
+    : executeQuery{std::move(executeQuery)} {
+    resetState();
+}
+
+void DuckDBScanSharedState::resetState() {
+    queryResult.reset();
+    queryResult = executeQuery();
+    numRows = queryResult->RowCount();
 }
 
 struct DuckDBScanFunction {
@@ -103,12 +110,10 @@ struct DuckDBScanFunction {
 std::unique_ptr<TableFuncSharedState> DuckDBScanFunction::initSharedState(
     const TableFuncInitSharedStateInput& input) {
     auto scanBindData = input.bindData->constPtrCast<DuckDBScanBindData>();
-    auto result = scanBindData->connector.executeQuery(scanBindData->getSQL());
-    if (result->HasError()) {
-        throw RuntimeException(
-            std::format("Failed to execute query due to error: {}", result->GetError()));
-    }
-    return std::make_unique<DuckDBScanSharedState>(std::move(result));
+    return std::make_unique<DuckDBScanSharedState>(
+        [&connector = scanBindData->connector, sql = scanBindData->getSQL()] {
+            return connector.executeQuery(sql);
+        });
 }
 
 std::unique_ptr<TableFuncLocalState> DuckDBScanFunction::initLocalState(

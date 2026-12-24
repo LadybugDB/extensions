@@ -125,6 +125,17 @@ std::string SqliteScanBindData::getDescription() const {
     return getSQL();
 }
 
+void SqliteScanSharedState::resetState() {
+    queryResult = {};
+    queryResult = connector.executeQuery(sql);
+    if (!queryResult.success) {
+        throw RuntimeException(std::format("Failed to execute SQLite query due to error: {}",
+            queryResult.errorMessage));
+    }
+    numRows = queryResult.numRows;
+    currentOffset = 0;
+}
+
 struct SqliteScanFunction {
     static constexpr char SQLITE_SCAN_FUNC_NAME[] = "sqlite_scan";
 
@@ -144,12 +155,7 @@ struct SqliteScanFunction {
 std::unique_ptr<TableFuncSharedState> SqliteScanFunction::initSharedState(
     const TableFuncInitSharedStateInput& input) {
     auto scanBindData = input.bindData->constPtrCast<SqliteScanBindData>();
-    auto result = scanBindData->connector.executeQuery(scanBindData->getSQL());
-    if (!result.success) {
-        throw RuntimeException(
-            std::format("Failed to execute SQLite query due to error: {}", result.errorMessage));
-    }
-    return std::make_unique<SqliteScanSharedState>(std::move(result));
+    return std::make_unique<SqliteScanSharedState>(scanBindData->connector, scanBindData->getSQL());
 }
 
 std::unique_ptr<TableFuncLocalState> SqliteScanFunction::initLocalState(

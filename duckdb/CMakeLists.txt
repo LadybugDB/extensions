@@ -19,6 +19,7 @@ add_subdirectory(src/function)
 add_subdirectory(src/storage)
 add_subdirectory(src/installer)
 add_subdirectory(src/loader)
+add_subdirectory(test)
 
 build_extension_lib(${BUILD_STATIC_EXTENSION} "duckdb")
 

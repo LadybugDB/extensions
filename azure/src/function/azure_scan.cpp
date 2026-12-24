@@ -39,8 +39,10 @@ static std::unique_ptr<TableFuncBindData> bindFunc(main::ClientContext* context,
 std::unique_ptr<TableFuncSharedState> initAzureScanSharedState(
     const TableFuncInitSharedStateInput& input) {
     auto azureScanBindData = input.bindData->constPtrCast<AzureScanBindData>();
-    auto queryResult = azureScanBindData->connector->executeQuery(azureScanBindData->query);
-    return std::make_unique<duckdb_extension::DuckDBScanSharedState>(std::move(queryResult));
+    return std::make_unique<duckdb_extension::DuckDBScanSharedState>(
+        [connector = azureScanBindData->connector, query = azureScanBindData->query] {
+            return connector->executeQuery(query);
+        });
 }
 
 offset_t tableFunc(const TableFuncInput& input, TableFuncOutput& output) {

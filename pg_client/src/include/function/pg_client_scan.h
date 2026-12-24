@@ -83,12 +83,18 @@ struct PgClientScanBindData : function::TableFuncBindData {
 };
 
 struct PgClientScanSharedState final : function::TableFuncSharedState {
+    const PgClientConnector& connector;
+    std::string sql;
     PgClientQueryResult queryResult;
-    uint64_t currentOffset;
+    uint64_t currentOffset = 0;
 
-    explicit PgClientScanSharedState(PgClientQueryResult queryResult)
-        : TableFuncSharedState{queryResult.numRows},
-          queryResult{std::move(queryResult)}, currentOffset{0} {}
+    PgClientScanSharedState(const PgClientConnector& connector, std::string sql)
+        : connector{connector}, sql{std::move(sql)} {
+        resetState();
+    }
+
+    // A cached plan reads the source again, which may have changed since the last execution.
+    void resetState() override;
 };
 
 function::TableFunction getScanFunction(std::shared_ptr<PgClientTableScanInfo> scanInfo);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <optional>
 #include <utility>
 
@@ -106,9 +107,15 @@ struct DuckDBScanBindData : function::TableFuncBindData {
 };
 
 struct DuckDBScanSharedState final : function::TableFuncSharedState {
-    explicit DuckDBScanSharedState(std::shared_ptr<duckdb::QueryResult> queryResult);
+    using execute_query_t = std::function<std::unique_ptr<duckdb::QueryResult>()>;
 
-    std::shared_ptr<duckdb::QueryResult> queryResult;
+    explicit DuckDBScanSharedState(execute_query_t executeQuery);
+
+    // A cached plan reads the source again, which may have changed since the last execution.
+    void resetState() override;
+
+    execute_query_t executeQuery;
+    std::unique_ptr<duckdb::QueryResult> queryResult;
 };
 
 function::TableFunction getScanFunction(std::shared_ptr<DuckDBTableScanInfo> scanInfo);

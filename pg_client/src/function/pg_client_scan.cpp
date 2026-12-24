@@ -61,6 +61,17 @@ std::string PgClientScanBindData::getDescription() const {
     return getSQL();
 }
 
+void PgClientScanSharedState::resetState() {
+    queryResult = {};
+    queryResult = connector.executeQuery(sql);
+    if (!queryResult.success) {
+        throw RuntimeException(
+            std::format("Failed to execute query due to error: {}", queryResult.errorMessage));
+    }
+    numRows = queryResult.numRows;
+    currentOffset = 0;
+}
+
 struct PgClientScanFunction {
     static constexpr char PG_CLIENT_SCAN_FUNC_NAME[] = "pg_client_scan";
 
@@ -91,12 +102,7 @@ std::unique_ptr<TableFuncSharedState> PgClientScanFunction::initSharedState(
     if (sql.empty()) {
         throw RuntimeException("PgClientScanFunction::initSharedState: SQL is empty");
     }
-    auto result = scanBindData->connector.executeQuery(sql);
-    if (!result.success) {
-        throw RuntimeException(
-            std::format("Failed to execute query due to error: {}", result.errorMessage));
-    }
-    return std::make_unique<PgClientScanSharedState>(std::move(result));
+    return std::make_unique<PgClientScanSharedState>(scanBindData->connector, std::move(sql));
 }
 
 std::unique_ptr<TableFuncLocalState> PgClientScanFunction::initLocalState(
