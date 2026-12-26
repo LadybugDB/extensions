@@ -906,6 +906,10 @@ common::offset_t OnDiskHNSWIndex::searchNNInUpperLayer(const EmbeddingHandle& qu
         minDist = searchState.metricFunc(queryVector.getPtr(), currNodeVector.getPtr(),
             embeddings->getDimension());
     }
+    // A neighbour that was compared before cannot be closer than the current node.
+    auto& visited = searchState.visited;
+    visited.reset();
+    visited.add(currentNodeOffset);
     const auto scanState = searchState.upperGraph->prepareRelScan(*searchState.upperRelTableEntry,
         hnswStorageInfo.upperRelTableID, indexInfo.tableID, {} /* relProperties */);
     while (minDist < lastMinDist) {
@@ -915,6 +919,10 @@ common::offset_t OnDiskHNSWIndex::searchNNInUpperLayer(const EmbeddingHandle& qu
         for (const auto neighborChunk : neighborItr) {
             neighborChunk.forEach([&](auto neighbors, auto, auto i) {
                 auto neighbor = neighbors[i];
+                if (visited.contains(neighbor.offset)) {
+                    return;
+                }
+                visited.add(neighbor.offset);
                 const auto nbrVector =
                     embeddings->getEmbedding(neighbor.offset, *searchState.embeddingScanState);
                 if (!nbrVector.isNull()) {
