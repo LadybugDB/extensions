@@ -631,6 +631,20 @@ void CachedQuantizedColumn::setQuantizedRecord(common::offset_t offset, uint8_t 
     views[offset] = QuantizedEmbeddingView{dst, scales[offset], normSqs[offset]};
 }
 
+void CachedQuantizedColumn::prefetch(common::offset_t offset) const {
+#if defined(__GNUC__)
+    static constexpr uint64_t CACHE_LINE_BYTES = 64;
+    // The hardware prefetcher loads the rest of a longer payload.
+    static constexpr uint64_t MAX_PREFETCH_BYTES = 8 * CACHE_LINE_BYTES;
+    const auto payload = payloadDataPtr + offset * strideBytes;
+    for (auto i = 0u; i < std::min(payloadBytes, MAX_PREFETCH_BYTES); i += CACHE_LINE_BYTES) {
+        __builtin_prefetch(payload + i);
+    }
+#else
+    (void)offset;
+#endif
+}
+
 CachedQuantizedEmbeddings::CachedQuantizedEmbeddings(common::ArrayTypeInfo typeInfo,
     storage::NodeTable& sourceTable, std::shared_ptr<CachedQuantizedColumn> cachedColumn,
     QuantizationType quantization)
@@ -657,6 +671,12 @@ EmbeddingHandle CachedQuantizedEmbeddings::getEmbedding(common::offset_t offset,
         return EmbeddingHandle::createNullHandle();
     }
     return EmbeddingHandle{offset, &scanState};
+}
+
+void CachedQuantizedEmbeddings::prefetch(common::offset_t offset) const {
+    if (offset < cachedColumn->getNumNodes()) {
+        cachedColumn->prefetch(offset);
+    }
 }
 
 metric_func_t CachedQuantizedEmbeddings::getMetricFunction(MetricType metric) const {

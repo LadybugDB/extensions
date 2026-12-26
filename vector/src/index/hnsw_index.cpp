@@ -1108,6 +1108,12 @@ void OnDiskHNSWIndex::oneHopSearch(const EmbeddingHandle& queryVector,
     min_node_priority_queue_t& candidates, max_node_priority_queue_t& results) const {
     for (const auto neighborChunk : nbrItr) {
         neighborChunk.forEach([&](auto neighbors, auto, auto i) {
+            const auto offset = neighbors[i].offset;
+            if (!searchState.visited.contains(offset) && searchState.isMasked(offset)) {
+                searchState.embeddings->prefetch(offset);
+            }
+        });
+        neighborChunk.forEach([&](auto neighbors, auto, auto i) {
             const auto nbr = neighbors[i];
             if (!searchState.visited.contains(nbr.offset) && searchState.isMasked(nbr.offset)) {
                 const auto nbrVector = searchState.embeddings->getEmbedding(nbr.offset,
