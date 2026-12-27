@@ -2,6 +2,7 @@
 
 #include "catalog/catalog.h"
 #include "catalog/fts_index_catalog_entry.h"
+#include "function/count_terms.h"
 #include "function/create_fts_index.h"
 #include "function/drop_fts_index.h"
 #include "function/query_fts_index.h"
@@ -57,6 +58,7 @@ void FtsExtension::load(main::ClientContext* context) {
     auto& db = *context->getDatabase();
     ExtensionUtils::addScalarFunc<StemFunction>(db);
     ExtensionUtils::addScalarFunc<TokenizeFunction>(db);
+    ExtensionUtils::addScalarFunc<CountTermsFunction>(db);
     ExtensionUtils::addTableFunc<QueryFTSFunction>(db);
     ExtensionUtils::addStandaloneTableFunc<CreateFTSFunction>(db);
     ExtensionUtils::addInternalStandaloneTableFunc<InternalCreateFTSFunction>(db);

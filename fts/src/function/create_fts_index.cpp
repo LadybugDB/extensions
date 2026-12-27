@@ -10,6 +10,7 @@
 #include "common/exception/binder.h"
 #include "common/string_utils.h"
 #include "common/types/value/nested.h"
+#include "function/count_terms.h"
 #include "function/fts_bind_data.h"
 #include "function/fts_config.h"
 #include "function/fts_index_utils.h"
@@ -169,9 +170,15 @@ static std::string dropResidueStatements(ClientContext& context, table_id_t tabl
         return isResidueAppearsInTable(catalog, transaction, entry, termsTableName, docsTableName);
     });
     maybeDropTable(appearsInfoTableName, [](catalog::TableCatalogEntry* entry) {
-        return isResidueNodeTable(entry, "ID",
-            {{"ID", common::LogicalTypeID::SERIAL}, {"term", common::LogicalTypeID::STRING},
-                {"docID", common::LogicalTypeID::INT64}});
+        std::vector<std::pair<std::string, common::LogicalTypeID>> properties{
+            {"ID", common::LogicalTypeID::SERIAL}, {"term", common::LogicalTypeID::STRING},
+            {"docID", common::LogicalTypeID::INT64}};
+        // Earlier versions created the table without tf.
+        if (isResidueNodeTable(entry, "ID", properties)) {
+            return true;
+        }
+        properties.emplace_back("tf", common::LogicalTypeID::UINT64);
+        return isResidueNodeTable(entry, "ID", properties);
     });
     maybeDropTable(docsTableName, [](catalog::TableCatalogEntry* entry) {
         return isResidueNodeTable(entry, "docID",
@@ -242,6 +249,21 @@ static std::string createStopWordsTable([[maybe_unused]] const ClientContext& co
     return query;
 }
 
+// Returns the expression for the terms of a document `b` and how often each occurs in it.
+static std::string getCountTermsExpression(const CreateFTSBindData& bindData,
+    const catalog::TableCatalogEntry& tableEntry) {
+    const auto tokenizeMacro = StringUtils::quoteIdentifier(
+        FTSUtils::getTokenizeMacroName(bindData.tableID, bindData.indexName));
+    std::string tokens;
+    for (auto& propertyID : bindData.propertyIDs) {
+        tokens += std::format("{}{}(b.{})", tokens.empty() ? "" : ", ", tokenizeMacro,
+            StringUtils::quoteIdentifier(tableEntry.getProperty(propertyID).getName()));
+    }
+    return std::format("{}([{}], '{}', '{}')", CountTermsFunction::name, tokens,
+        FTSUtils::escapeCypherString(bindData.createFTSConfig.stemmer),
+        FTSUtils::escapeCypherString(bindData.createFTSConfig.stopWordsTableInfo.tableName));
+}
+
 std::string createFTSIndexQuery(ClientContext& context, const TableFuncBindData& bindData) {
     auto ftsBindData = bindData.constPtrCast<CreateFTSBindData>();
     auto tableID = ftsBindData->tableID;
@@ -279,32 +301,22 @@ std::string createFTSIndexQuery(ClientContext& context, const TableFuncBindData&
     // one.
     query += createStopWordsTable(context, ftsBindData->createFTSConfig.stopWordsTableInfo);
 
-    // Create the terms_in_doc table which servers as a temporary table to store the
-    // relationship between terms and docs.
-    auto appearsInfoTableName = FTSUtils::getAppearsInfoTableName(tableID, indexName);
-    query += std::format("CREATE NODE TABLE {} (ID SERIAL, term string, docID INT64, primary "
-                         "key(ID));",
-        StringUtils::quoteIdentifier(appearsInfoTableName));
     auto tableName = ftsBindData->tableName;
     auto tableEntry = catalog::Catalog::Get(context)->getTableCatalogEntry(
         transaction::Transaction::Get(context), tableName);
-    for (auto& property : ftsBindData->propertyIDs) {
-        auto propertyName = tableEntry->getProperty(property).getName();
-        query += std::format("COPY {} FROM "
-                             "(MATCH (b:{}) "
-                             "WITH {}(b.{}) AS tk, OFFSET(ID(b)) AS id "
-                             "UNWIND tk AS t "
-                             "WITH t AS t1, id AS id1 "
-                             "WHERE t1 is NOT NULL AND SIZE(t1) > 0 AND "
-                             "NOT EXISTS {{MATCH (s:{} {{sw: t1}})}} "
-                             "RETURN STEM(t1, '{}'), id1);",
-            StringUtils::quoteIdentifier(appearsInfoTableName),
-            StringUtils::quoteIdentifier(tableName),
-            StringUtils::quoteIdentifier(FTSUtils::getTokenizeMacroName(tableID, indexName)),
-            StringUtils::quoteIdentifier(propertyName),
-            StringUtils::quoteIdentifier(ftsBindData->createFTSConfig.stopWordsTableInfo.tableName),
-            FTSUtils::escapeCypherString(ftsBindData->createFTSConfig.stemmer));
-    }
+
+    // Create the appears_info table which serves as a temporary table to store how often each term
+    // occurs in each document.
+    auto appearsInfoTableName = FTSUtils::getAppearsInfoTableName(tableID, indexName);
+    query += std::format("CREATE NODE TABLE {} (ID SERIAL, term STRING, docID INT64, tf UINT64, "
+                         "PRIMARY KEY(ID));",
+        StringUtils::quoteIdentifier(appearsInfoTableName));
+    query += std::format("COPY {} FROM (MATCH (b:{}) "
+                         "WITH OFFSET(ID(b)) AS id, {} AS terms "
+                         "UNWIND terms AS t "
+                         "RETURN t.term, id, t.tf);",
+        StringUtils::quoteIdentifier(appearsInfoTableName), StringUtils::quoteIdentifier(tableName),
+        getCountTermsExpression(*ftsBindData, *tableEntry));
 
     auto docsTableName = FTSUtils::getDocsTableName(tableID, indexName);
     // Create the docs table which records the number of words in each document.
@@ -312,7 +324,7 @@ std::string createFTSIndexQuery(ClientContext& context, const TableFuncBindData&
         StringUtils::quoteIdentifier(docsTableName));
     query += std::format("COPY {} FROM "
                          "(MATCH (t:{}) "
-                         "RETURN t.docID, CAST(count(t) AS UINT64)); ",
+                         "RETURN t.docID, CAST(sum(t.tf) AS UINT64)); ",
         StringUtils::quoteIdentifier(docsTableName),
         StringUtils::quoteIdentifier(appearsInfoTableName));
 
@@ -322,7 +334,7 @@ std::string createFTSIndexQuery(ClientContext& context, const TableFuncBindData&
         StringUtils::quoteIdentifier(termsTableName));
     query += std::format("COPY {} FROM "
                          "(MATCH (t:{}) "
-                         "RETURN t.term, CAST(count(distinct t.docID) AS UINT64));",
+                         "RETURN t.term, CAST(count(*) AS UINT64));",
         StringUtils::quoteIdentifier(termsTableName),
         StringUtils::quoteIdentifier(appearsInfoTableName));
 
@@ -334,11 +346,11 @@ std::string createFTSIndexQuery(ClientContext& context, const TableFuncBindData&
         StringUtils::quoteIdentifier(termsTableName), StringUtils::quoteIdentifier(docsTableName));
     query += std::format("COPY {} FROM ("
                          "MATCH (b:{}) "
-                         "RETURN b.term, b.docID, CAST(count(*) as UINT64));",
+                         "RETURN b.term, b.docID, b.tf);",
         StringUtils::quoteIdentifier(appearsInTableName),
         StringUtils::quoteIdentifier(appearsInfoTableName));
 
-    // Drop the intermediate terms_in_doc table.
+    // Drop the intermediate appears_info table.
     query += std::format("DROP TABLE {};", StringUtils::quoteIdentifier(appearsInfoTableName));
     query += "COMMIT;";
     std::string properties = "[";
