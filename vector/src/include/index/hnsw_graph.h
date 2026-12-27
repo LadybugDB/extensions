@@ -324,6 +324,9 @@ struct CompressedOffsetsView {
     virtual ~CompressedOffsetsView() = default;
 
     virtual common::offset_t getNodeOffsetAtomic(common::offset_t csrOffset) const = 0;
+    // Stops at the first invalid offset.
+    virtual void getNodeOffsets(common::offset_t startCSROffset, common::offset_t numOffsets,
+        std::vector<common::offset_t>& nodeOffsets) const = 0;
     virtual void setNodeOffsetAtomic(common::offset_t csrOffset, common::offset_t nodeID) = 0;
     common::offset_t at(common::offset_t offset) const { return getNodeOffsetAtomic(offset); };
 
@@ -351,6 +354,11 @@ public:
     }
     common::offset_t getNodeOffset(common::offset_t csrOffset) const {
         return view->getNodeOffsetAtomic(csrOffset);
+    }
+
+    void getNodeOffsets(common::offset_t startCSROffset, common::offset_t numOffsets,
+        std::vector<common::offset_t>& nodeOffsets) const {
+        view->getNodeOffsets(startCSROffset, numOffsets, nodeOffsets);
     }
 
 private:
@@ -384,6 +392,10 @@ public:
         DASSERT(numNbrs <= maxDegree);
         DASSERT(nodeOffset < numNodes);
         return dstNodes.getNeighbors(nodeOffset, maxDegree, numNbrs);
+    }
+
+    void getNeighbors(common::offset_t nodeOffset, std::vector<common::offset_t>& neighbors) const {
+        dstNodes.getNodeOffsets(nodeOffset * maxDegree, getCSRLength(nodeOffset), neighbors);
     }
 
     common::length_t getMaxDegree() const { return maxDegree; }

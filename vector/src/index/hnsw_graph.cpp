@@ -878,6 +878,18 @@ struct TypedCompressedView final : CompressedOffsetsView {
         return dstNodes[idx].load(std::memory_order_relaxed);
     }
 
+    void getNodeOffsets(common::offset_t startIdx, common::offset_t numOffsets,
+        std::vector<common::offset_t>& nodeOffsets) const override {
+        nodeOffsets.clear();
+        for (const auto& dstNode : dstNodes.subspan(startIdx, numOffsets)) {
+            const auto nodeOffset = dstNode.load(std::memory_order_relaxed);
+            if (nodeOffset == invalidOffset) {
+                break;
+            }
+            nodeOffsets.push_back(nodeOffset);
+        }
+    }
+
     void setNodeOffsetAtomic(common::offset_t idx, common::offset_t nodeOffset) override {
         DASSERT(nodeOffset <= invalidOffset);
         dstNodes[idx].store(static_cast<CompressedType>(nodeOffset), std::memory_order_relaxed);

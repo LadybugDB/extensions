@@ -69,17 +69,6 @@ void InMemHNSWLayer::insert(common::offset_t offset, common::offset_t entryPoint
     }
 }
 
-static decltype(auto) getNodeOffsets(const compressed_offsets_t& nodes) {
-    std::vector<common::offset_t> nbrOffsets;
-    for (const auto nodeOffset : nodes) {
-        if (nodeOffset == common::INVALID_OFFSET) {
-            break;
-        }
-        nbrOffsets.push_back(nodeOffset);
-    }
-    return nbrOffsets;
-}
-
 common::offset_t InMemHNSWLayer::searchNN(const EmbeddingHandle& queryVector,
     common::offset_t entryNode, GetEmbeddingsScanState& scanState) const {
     auto currentNodeOffset = entryNode;
@@ -92,11 +81,12 @@ common::offset_t InMemHNSWLayer::searchNN(const EmbeddingHandle& queryVector,
     auto minDist =
         info.metricFunc(queryVector.getPtr(), currNodeVector.getPtr(), info.getDimension());
 
+    std::vector<common::offset_t> nbrOffsets;
     DASSERT(lastMinDist >= 0);
     DASSERT(minDist >= 0);
     while (minDist < lastMinDist) {
         lastMinDist = minDist;
-        auto nbrOffsets = getNodeOffsets(graph->getNeighbors(currentNodeOffset));
+        graph->getNeighbors(currentNodeOffset, nbrOffsets);
         auto nbrVectors = info.getEmbeddings(nbrOffsets, scanState);
         DASSERT(nbrOffsets.size() == nbrVectors.size());
         for (common::offset_t i = 0; i < nbrOffsets.size(); ++i) {
@@ -167,6 +157,7 @@ std::vector<NodeWithDistance> InMemHNSWLayer::searchKNN(const EmbeddingHandle& q
         info.getDimension(), candidates, result);
 
     const auto ef = std::max(k, configuredEf);
+    std::vector<common::offset_t> nbrOffsets;
     while (!candidates.empty()) {
         auto [candidate, candidateDist] = candidates.top();
         // Break here if adding closestNode to result will exceed efs or not improve the results.
@@ -174,14 +165,12 @@ std::vector<NodeWithDistance> InMemHNSWLayer::searchKNN(const EmbeddingHandle& q
             break;
         }
         candidates.pop();
-        auto nbrOffsets = getNodeOffsets(graph->getNeighbors(candidate));
+        graph->getNeighbors(candidate, nbrOffsets);
+        nbrOffsets.resize(visited.addAll(nbrOffsets));
         auto nbrVectors = info.getEmbeddings(nbrOffsets, scanState);
         for (common::offset_t i = 0; i < nbrOffsets.size(); ++i) {
-            const auto nbrOffset = nbrOffsets[i];
-            if (!visited.contains(nbrOffset)) {
-                processNbrNodeInKNNSearch(queryVector, nbrVectors[i], nbrOffset, ef, visited,
-                    info.metricFunc, info.getDimension(), candidates, result);
-            }
+            processNbrNodeInKNNSearch(queryVector, nbrVectors[i], nbrOffsets[i], ef, visited,
+                info.metricFunc, info.getDimension(), candidates, result);
         }
     }
     return HNSWIndex::popTopK(result, k);
@@ -203,8 +192,8 @@ static std::vector<NodeWithDistanceAndEmbedding> populateNeighbours(const InMemH
     GetEmbeddingsScanState& scanState) {
     std::vector<NodeWithDistanceAndEmbedding> nbrs;
     const auto vector = info.getEmbedding(nodeOffset, scanState);
-    const auto neighbors = graph->getNeighbors(nodeOffset);
-    auto nbrOffsets = getNodeOffsets(neighbors);
+    std::vector<common::offset_t> nbrOffsets;
+    graph->getNeighbors(nodeOffset, nbrOffsets);
     auto nbrVectors = info.getEmbeddings(nbrOffsets, scanState);
     nbrs.reserve(numNbrs);
     for (common::offset_t i = 0; i < nbrOffsets.size(); ++i) {
