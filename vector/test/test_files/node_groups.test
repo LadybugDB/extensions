@@ -1,0 +1,63 @@
+-DATASET CSV empty
+-BUFFER_POOL_SIZE 536870912
+
+--
+
+# 700 vectors in 300,000 rows, so that the neighbours of a node are in all three node groups. Every
+# search has to return the same rows as a scan.
+-CASE SearchOverSeveralNodeGroups
+-LOAD_DYNAMIC_EXTENSION vector
+-STATEMENT CREATE NODE TABLE E(id INT64 PRIMARY KEY, v FLOAT[3]);
+---- ok
+-STATEMENT COPY E FROM (UNWIND range(0, 299999) AS i RETURN i, CASE WHEN i % 430 = 0 THEN CAST([(i / 430 * 37) % 101, (i / 430 * 61) % 103, (i / 430 * 17) % 107], 'FLOAT[3]') ELSE NULL END);
+---- ok
+-STATEMENT CALL CREATE_VECTOR_INDEX('E', 'idx', 'v', metric := 'l2');
+---- ok
+-STATEMENT MATCH (e:E) WHERE e.v IS NOT NULL WITH e, array_distance(e.v, CAST([10, 20, 30], 'FLOAT[3]')) AS d ORDER BY d, e.id LIMIT 10 WITH collect(e.id) AS nearest CALL QUERY_VECTOR_INDEX('E', 'idx', [10.0, 20.0, 30.0], 10, efs := 400) WHERE node.id IN nearest RETURN count(*), count(DISTINCT CAST(offset(id(node)) / 131072 AS INT64)) > 1;
+---- 1
+10|True
+-LOG OtherBuildAndSearchPaths
+-STATEMENT CALL CREATE_VECTOR_INDEX('E', 'uncached', 'v', metric := 'l2', cache_embeddings := false);
+---- ok
+-STATEMENT MATCH (e:E) WHERE e.v IS NOT NULL WITH e, array_distance(e.v, CAST([10, 20, 30], 'FLOAT[3]')) AS d ORDER BY d, e.id LIMIT 10 WITH collect(e.id) AS nearest CALL QUERY_VECTOR_INDEX('E', 'uncached', [10.0, 20.0, 30.0], 10, efs := 400) WHERE node.id IN nearest RETURN count(*), count(DISTINCT CAST(offset(id(node)) / 131072 AS INT64)) > 1;
+---- 1
+10|True
+-STATEMENT CALL CREATE_VECTOR_INDEX('E', 'quantized', 'v', metric := 'l2', quantization := 'sq8');
+---- ok
+-STATEMENT MATCH (e:E) WHERE e.v IS NOT NULL WITH e, array_distance(e.v, CAST([10, 20, 30], 'FLOAT[3]')) AS d ORDER BY d, e.id LIMIT 10 WITH collect(e.id) AS nearest CALL QUERY_VECTOR_INDEX('E', 'quantized', [10.0, 20.0, 30.0], 10, efs := 400) WHERE node.id IN nearest RETURN count(*), count(DISTINCT CAST(offset(id(node)) / 131072 AS INT64)) > 1;
+---- 1
+10|True
+-STATEMENT CALL DROP_VECTOR_INDEX('E', 'uncached');
+---- ok
+-STATEMENT CALL DROP_VECTOR_INDEX('E', 'quantized');
+---- ok
+-LOG RowsDeletedInEveryGroup
+-STATEMENT MATCH (e:E) WHERE e.v IS NOT NULL AND e.id % 860 = 0 DELETE e;
+---- ok
+-STATEMENT MATCH (e:E) WHERE e.v IS NOT NULL WITH e, array_distance(e.v, CAST([10, 20, 30], 'FLOAT[3]')) AS d ORDER BY d, e.id LIMIT 10 WITH collect(e.id) AS nearest CALL QUERY_VECTOR_INDEX('E', 'idx', [10.0, 20.0, 30.0], 10, efs := 400) WHERE node.id IN nearest RETURN count(*), count(DISTINCT CAST(offset(id(node)) / 131072 AS INT64)) > 1;
+---- 1
+10|True
+-LOG RowsUpdated
+-STATEMENT MATCH (e:E) WHERE e.id IN [430, 140190, 280790] SET e.v = CAST([10, 20, 31], 'FLOAT[3]');
+---- ok
+-STATEMENT MATCH (e:E) WHERE e.v IS NOT NULL WITH e, array_distance(e.v, CAST([10, 20, 30], 'FLOAT[3]')) AS d ORDER BY d, e.id LIMIT 10 WITH collect(e.id) AS nearest CALL QUERY_VECTOR_INDEX('E', 'idx', [10.0, 20.0, 30.0], 10, efs := 400) WHERE node.id IN nearest RETURN count(*), count(DISTINCT CAST(offset(id(node)) / 131072 AS INT64)) > 1;
+---- 1
+10|True
+-LOG RowsAdded
+-STATEMENT CREATE (:E {id: 300000, v: CAST([10, 20, 30], 'FLOAT[3]')});
+---- ok
+-STATEMENT CALL QUERY_VECTOR_INDEX('E', 'idx', [10.0, 20.0, 30.0], 4, efs := 400) RETURN node.id;
+---- 4
+300000
+430
+140190
+280790
+-STATEMENT MATCH (e:E) WHERE e.v IS NOT NULL WITH e, array_distance(e.v, CAST([10, 20, 30], 'FLOAT[3]')) AS d ORDER BY d, e.id LIMIT 10 WITH collect(e.id) AS nearest CALL QUERY_VECTOR_INDEX('E', 'idx', [10.0, 20.0, 30.0], 10, efs := 400) WHERE node.id IN nearest RETURN count(*), count(DISTINCT CAST(offset(id(node)) / 131072 AS INT64)) > 1;
+---- 1
+10|True
+-LOG AfterCheckpoint
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (e:E) WHERE e.v IS NOT NULL WITH e, array_distance(e.v, CAST([10, 20, 30], 'FLOAT[3]')) AS d ORDER BY d, e.id LIMIT 10 WITH collect(e.id) AS nearest CALL QUERY_VECTOR_INDEX('E', 'idx', [10.0, 20.0, 30.0], 10, efs := 400) WHERE node.id IN nearest RETURN count(*), count(DISTINCT CAST(offset(id(node)) / 131072 AS INT64)) > 1;
+---- 1
+10|True

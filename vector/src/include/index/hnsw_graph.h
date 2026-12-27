@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <bitset>
 #include <cmath>
 #include <format>
@@ -226,11 +227,23 @@ public:
 
     transaction::Transaction* getTransaction() const { return transaction; }
     storage::NodeTableScanState& getScanState() { return *scanState; }
+    storage::NodeTableScanState& getCommittedScanState(common::node_group_idx_t nodeGroupIdx);
     common::DataChunk& getScanChunk() { return scanChunk; }
 
 private:
+    // A scan state describes every segment of the column in its node group, which can take a few
+    // megabytes for long vectors.
+    static constexpr uint64_t NUM_COMMITTED_SCAN_STATES = 64;
+
     transaction::Transaction* transaction;
+    storage::NodeTable& nodeTable;
+    common::column_id_t columnID;
     std::unique_ptr<storage::NodeTableScanState> scanState;
+    // The neighbours in the graph are spread over the node groups, and initializing a scan state
+    // takes much longer than a lookup. The state of a node group is kept at its index modulo the
+    // size.
+    std::array<std::unique_ptr<storage::NodeTableScanState>, NUM_COMMITTED_SCAN_STATES>
+        committedScanStates;
     common::DataChunk scanChunk;
 
     // Used for managing used space in the output list data vector
