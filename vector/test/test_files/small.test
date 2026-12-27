@@ -614,3 +614,18 @@ embeddings|e_hnsw_index|HNSW|[vec]|True|CALL CREATE_VECTOR_INDEX('embeddings', '
 1|1.000000
 2|1.414214
 3|2.236068
+
+# Nodes of the upper layer get more neighbours than a vector holds values.
+-CASE LargeUpperDegree
+-LOAD_DYNAMIC_EXTENSION vector
+-STATEMENT CREATE NODE TABLE tab (id INT64 PRIMARY KEY, vec FLOAT[2]);
+---- ok
+-STATEMENT UNWIND range(1, 2100) AS i CREATE (:tab {id: i, vec: CAST([1.0, i] AS FLOAT[2])});
+---- ok
+-STATEMENT CALL CREATE_VECTOR_INDEX('tab', 'idx', 'vec', metric := 'l2', mu := 1700, pu := 0.999);
+---- ok
+-STATEMENT CALL QUERY_VECTOR_INDEX('tab', 'idx', [1.0, 700.2], 2) RETURN node.id ORDER BY distance;
+-CHECK_ORDER
+---- 2
+700
+701

@@ -66,3 +66,47 @@
 333
 444
 598
+
+# The last rows of the table are deleted before the index is built.
+-CASE CreateIndexAfterDeletingLastRows_cosine
+-LOAD_DYNAMIC_EXTENSION vector
+-STATEMENT CREATE NODE TABLE embeddings (id int64, vec FLOAT[8], PRIMARY KEY (id));
+---- ok
+-STATEMENT COPY embeddings FROM "${LBUG_ROOT_DIRECTORY}/dataset/embeddings/embeddings-8-1k.csv" (deLim=',', parallel=false);
+---- ok
+-STATEMENT MATCH (e:embeddings) WHERE e.id >= 200 DELETE e;
+---- ok
+-STATEMENT CALL CREATE_VECTOR_INDEX('embeddings', 'idx', 'vec', metric := 'cosine');
+---- ok
+-STATEMENT CALL QUERY_VECTOR_INDEX('embeddings', 'idx', [0.1521,0.3021,0.5366,0.2774,0.5593,0.5589,0.1365,0.8557], 200, efs := 500) RETURN count(*), max(node.id) < 200;
+---- 1
+200|True
+-STATEMENT MATCH (e:embeddings) DELETE e;
+---- ok
+-STATEMENT CALL CREATE_VECTOR_INDEX('embeddings', 'idx2', 'vec', metric := 'cosine');
+---- ok
+-STATEMENT CALL QUERY_VECTOR_INDEX('embeddings', 'idx2', [0.1521,0.3021,0.5366,0.2774,0.5593,0.5589,0.1365,0.8557], 3) RETURN count(*);
+---- 1
+0
+
+# The last rows of the table are deleted before the index is built.
+-CASE CreateIndexAfterDeletingLastRows_l2
+-LOAD_DYNAMIC_EXTENSION vector
+-STATEMENT CREATE NODE TABLE embeddings (id int64, vec FLOAT[8], PRIMARY KEY (id));
+---- ok
+-STATEMENT COPY embeddings FROM "${LBUG_ROOT_DIRECTORY}/dataset/embeddings/embeddings-8-1k.csv" (deLim=',', parallel=false);
+---- ok
+-STATEMENT MATCH (e:embeddings) WHERE e.id >= 200 DELETE e;
+---- ok
+-STATEMENT CALL CREATE_VECTOR_INDEX('embeddings', 'idx', 'vec', metric := 'l2');
+---- ok
+-STATEMENT CALL QUERY_VECTOR_INDEX('embeddings', 'idx', [0.1521,0.3021,0.5366,0.2774,0.5593,0.5589,0.1365,0.8557], 200, efs := 500) RETURN count(*), max(node.id) < 200;
+---- 1
+200|True
+-STATEMENT MATCH (e:embeddings) DELETE e;
+---- ok
+-STATEMENT CALL CREATE_VECTOR_INDEX('embeddings', 'idx2', 'vec', metric := 'l2');
+---- ok
+-STATEMENT CALL QUERY_VECTOR_INDEX('embeddings', 'idx2', [0.1521,0.3021,0.5366,0.2774,0.5593,0.5589,0.1365,0.8557], 3) RETURN count(*);
+---- 1
+0

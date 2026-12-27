@@ -1,5 +1,7 @@
 #include "index/hnsw_graph.h"
 
+#include <algorithm>
+#include <array>
 #include <cstring>
 #include <unordered_set>
 
@@ -30,6 +32,16 @@ EmbeddingHandle::EmbeddingHandle(common::offset_t offset, GetEmbeddingsScanState
     }
 }
 
+std::vector<const void*> EmbeddingHandle::getPtrs(std::span<const EmbeddingHandle> embeddings) {
+    std::vector<const void*> ptrs;
+    ptrs.reserve(embeddings.size());
+    for (const auto& embedding : embeddings) {
+        DASSERT(!embedding.isNull());
+        ptrs.push_back(embedding.getPtr());
+    }
+    return ptrs;
+}
+
 EmbeddingHandle::~EmbeddingHandle() {
     if (!isNull() && lifetimeManager) {
         lifetimeManager->reclaimEmbedding(*this);
@@ -54,6 +66,37 @@ metric_func_t HNSWIndexEmbeddings::getMetricFunction(MetricType metric) const {
     return HNSWIndexUtils::getMetricsFunction(metric, info.typeInfo.getChildType());
 }
 
+batch_metric_func_t HNSWIndexEmbeddings::getBatchMetricFunction(MetricType metric) const {
+    return [metricFunc = getMetricFunction(metric)](const void* left,
+               std::span<const void* const> right, uint32_t dimension, double* distances) {
+        for (auto i = 0u; i < right.size(); i++) {
+            distances[i] = metricFunc(left, right[i], dimension);
+        }
+    };
+}
+
+void HNSWIndexEmbeddings::computeDistances(const EmbeddingHandle& embedding,
+    std::span<const common::offset_t> offsets, const batch_metric_func_t& metricFunc,
+    GetEmbeddingsScanState& scanState, double* distances) const {
+    const auto others = getEmbeddings(offsets, scanState);
+    metricFunc(embedding.getPtr(), EmbeddingHandle::getPtrs(others), getDimension(), distances);
+}
+
+// Views are in memory for the whole build, so they need no handles.
+template<typename View>
+static void computeDistancesToViews(const EmbeddingHandle& embedding, const View* views,
+    std::span<const common::offset_t> offsets, const batch_metric_func_t& metricFunc,
+    uint32_t dimension, double* distances) {
+    std::array<const void*, 64> ptrs{};
+    for (auto start = 0u; start < offsets.size(); start += ptrs.size()) {
+        const auto chunk = offsets.subspan(start, std::min(ptrs.size(), offsets.size() - start));
+        for (auto i = 0u; i < chunk.size(); i++) {
+            ptrs[i] = &views[chunk[i]];
+        }
+        metricFunc(embedding.getPtr(), {ptrs.data(), chunk.size()}, dimension, distances + start);
+    }
+}
+
 struct InMemEmbeddingLocalState : GetEmbeddingsScanState {
     explicit InMemEmbeddingLocalState(const CachedColumn* data, const common::LogicalType& type)
         : data(data), type(type) {}
@@ -65,6 +108,19 @@ struct InMemEmbeddingLocalState : GetEmbeddingsScanState {
 
     const CachedColumn* data;
     const common::LogicalType& type;
+};
+
+struct FloatInMemEmbeddingLocalState final : GetEmbeddingsScanState {
+    explicit FloatInMemEmbeddingLocalState(const FloatEmbeddingView* views) : views{views} {}
+
+    void* getEmbeddingPtr(const EmbeddingHandle& handle) override {
+        return const_cast<FloatEmbeddingView*>(&views[handle.offsetInData]);
+    }
+
+    void addEmbedding(const EmbeddingHandle&) override {}
+    void reclaimEmbedding(const EmbeddingHandle&) override {}
+
+    const FloatEmbeddingView* views;
 };
 
 struct QuantizedInMemEmbeddingLocalState : GetEmbeddingsScanState {
@@ -259,10 +315,47 @@ InMemEmbeddings::InMemEmbeddings(transaction::Transaction* transaction,
     } else {
         throw common::RuntimeException("Miss cached column, which should never happen.");
     }
+    if (hasFloatViews()) {
+        initFloatViews();
+    }
+}
+
+void InMemEmbeddings::initFloatViews() {
+    // A chunk has no values for deleted rows at its end, but the build asks for their embeddings
+    // too.
+    floatViews.resize(data->columnChunks.size() * common::StorageConfig::NODE_GROUP_SIZE,
+        FloatEmbeddingView{nullptr, 0});
+    for (auto groupIdx = 0u; groupIdx < data->columnChunks.size(); groupIdx++) {
+        if (data->columnChunks[groupIdx] == nullptr) {
+            continue;
+        }
+        const auto& listChunk = data->columnChunks[groupIdx]->cast<ListChunkData>();
+        const auto values = listChunk.getDataColumnChunk()->getData<float>();
+        const auto startOffset = StorageUtils::getStartOffsetOfNodeGroup(groupIdx);
+        for (auto i = 0u; i < listChunk.getNumValues(); i++) {
+            if (!listChunk.isNull(i)) {
+                floatViews[startOffset + i] = FloatDistance::getView(
+                    values + listChunk.getListStartOffset(i), info.getDimension());
+            }
+        }
+    }
+}
+
+metric_func_t InMemEmbeddings::getMetricFunction(MetricType metric) const {
+    return hasFloatViews() ? FloatDistance::getMetricFunction(metric) :
+                             HNSWIndexEmbeddings::getMetricFunction(metric);
+}
+
+batch_metric_func_t InMemEmbeddings::getBatchMetricFunction(MetricType metric) const {
+    return hasFloatViews() ? FloatDistance::getBatchMetricFunction(metric) :
+                             HNSWIndexEmbeddings::getBatchMetricFunction(metric);
 }
 
 std::unique_ptr<GetEmbeddingsScanState> InMemEmbeddings::constructScanState(
     transaction::Transaction*) const {
+    if (hasFloatViews()) {
+        return std::make_unique<FloatInMemEmbeddingLocalState>(floatViews.data());
+    }
     return std::make_unique<InMemEmbeddingLocalState>(data, info.typeInfo.getChildType());
 }
 
@@ -275,7 +368,8 @@ static bool isNull(common::offset_t offset, CachedColumn* data) {
 
 EmbeddingHandle InMemEmbeddings::getEmbedding(common::offset_t offset,
     GetEmbeddingsScanState& scanState) const {
-    if (isNull(offset, data)) {
+    if (hasFloatViews() ? offset >= floatViews.size() || floatViews[offset].values == nullptr :
+                          isNull(offset, data)) {
         return EmbeddingHandle::createNullHandle();
     }
     return EmbeddingHandle{offset, &scanState};
@@ -289,6 +383,17 @@ std::vector<EmbeddingHandle> InMemEmbeddings::getEmbeddings(
         ret.push_back(getEmbedding(offset, scanState));
     }
     return ret;
+}
+
+void InMemEmbeddings::computeDistances(const EmbeddingHandle& embedding,
+    std::span<const common::offset_t> offsets, const batch_metric_func_t& metricFunc,
+    GetEmbeddingsScanState& scanState, double* distances) const {
+    if (hasFloatViews()) {
+        computeDistancesToViews(embedding, floatViews.data(), offsets, metricFunc, getDimension(),
+            distances);
+    } else {
+        HNSWIndexEmbeddings::computeDistances(embedding, offsets, metricFunc, scanState, distances);
+    }
 }
 
 template<ScalarQuantizationInputType T>
@@ -406,6 +511,13 @@ std::vector<EmbeddingHandle> QuantizedInMemEmbeddings::getEmbeddings(
         ret.push_back(getEmbedding(offset, scanState));
     }
     return ret;
+}
+
+void QuantizedInMemEmbeddings::computeDistances(const EmbeddingHandle& embedding,
+    std::span<const common::offset_t> offsets, const batch_metric_func_t& metricFunc,
+    GetEmbeddingsScanState&, double* distances) const {
+    computeDistancesToViews(embedding, views.data(), offsets, metricFunc, getDimension(),
+        distances);
 }
 
 metric_func_t QuantizedInMemEmbeddings::getMetricFunction(MetricType metric) const {

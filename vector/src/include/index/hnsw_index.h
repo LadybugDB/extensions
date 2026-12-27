@@ -197,7 +197,7 @@ protected:
 struct InMemHNSWLayerInfo {
     common::offset_t numNodes;
     HNSWIndexEmbeddings* embeddings;
-    metric_func_t metricFunc;
+    batch_metric_func_t metricFunc;
     // The degree threshold of a node that will start to trigger shrinking during insertions. Thus,
     // it is also the max degree of a node in the graph before shrinking.
     int64_t degreeThresholdToShrink;
@@ -208,8 +208,8 @@ struct InMemHNSWLayerInfo {
     const NodeToHNSWGraphOffsetMap& offsetMap;
 
     InMemHNSWLayerInfo(common::offset_t numNodes, HNSWIndexEmbeddings* embeddings,
-        metric_func_t metricFunc, int64_t degreeThresholdToShrink, int64_t maxDegree, double alpha,
-        int64_t efc, const NodeToHNSWGraphOffsetMap& offsetMap)
+        batch_metric_func_t metricFunc, int64_t degreeThresholdToShrink, int64_t maxDegree,
+        double alpha, int64_t efc, const NodeToHNSWGraphOffsetMap& offsetMap)
         : numNodes{numNodes}, embeddings{embeddings}, metricFunc{std::move(metricFunc)},
           degreeThresholdToShrink{degreeThresholdToShrink}, maxDegree{maxDegree}, alpha{alpha},
           efc{efc}, offsetMap(offsetMap) {}
@@ -222,6 +222,9 @@ struct InMemHNSWLayerInfo {
     }
     std::vector<EmbeddingHandle> getEmbeddings(std::span<const common::offset_t> offsetsInGraph,
         GetEmbeddingsScanState& scanState) const;
+    void computeDistances(const EmbeddingHandle& embedding,
+        std::span<const common::offset_t> offsetsInGraph, GetEmbeddingsScanState& scanState,
+        std::vector<double>& distances) const;
 };
 
 class InMemHNSWLayer {
@@ -249,7 +252,7 @@ private:
         common::offset_t entryNode, common::length_t k, uint64_t configuredEf,
         VisitedState& visited, GetEmbeddingsScanState& scanState) const;
     static void shrinkForNode(const InMemHNSWLayerInfo& info, InMemHNSWGraph* graph,
-        common::offset_t nodeOffset, common::length_t numNbrs, GetEmbeddingsScanState& scanState);
+        common::offset_t nodeOffset, GetEmbeddingsScanState& scanState);
 
     void insertRel(common::offset_t srcNode, common::offset_t dstNode,
         GetEmbeddingsScanState& scanState);

@@ -8,6 +8,7 @@
 #include <unordered_map>
 
 #include "common/data_chunk/data_chunk.h"
+#include "index/float_distance.h"
 #include "index/hnsw_index_utils.h"
 #include "processor/operator/base_partitioner_shared_state.h"
 #include "storage/buffer_manager/memory_manager.h"
@@ -65,6 +66,7 @@ struct EmbeddingHandle {
 
     void* getPtr() const { return isNull() ? nullptr : lifetimeManager->getEmbeddingPtr(*this); }
     bool isNull() const { return offsetInData == common::INVALID_OFFSET; }
+    static std::vector<const void*> getPtrs(std::span<const EmbeddingHandle> embeddings);
     static EmbeddingHandle createNullHandle() { return EmbeddingHandle{common::INVALID_OFFSET}; }
 
     common::offset_t offsetInData;
@@ -80,9 +82,14 @@ public:
         GetEmbeddingsScanState& scanState) const = 0;
     virtual std::vector<EmbeddingHandle> getEmbeddings(std::span<const common::offset_t> offset,
         GetEmbeddingsScanState& scanState) const = 0;
+    // Computes the distances between an embedding and those at the offsets, which must not be NULL.
+    virtual void computeDistances(const EmbeddingHandle& embedding,
+        std::span<const common::offset_t> offsets, const batch_metric_func_t& metricFunc,
+        GetEmbeddingsScanState& scanState, double* distances) const;
 
     common::length_t getDimension() const { return info.getDimension(); }
     virtual metric_func_t getMetricFunction(MetricType metric) const;
+    virtual batch_metric_func_t getBatchMetricFunction(MetricType metric) const;
     virtual std::unique_ptr<GetEmbeddingsScanState> constructScanState(
         transaction::Transaction* transaction = nullptr) const = 0;
 
@@ -95,16 +102,30 @@ public:
     InMemEmbeddings(transaction::Transaction* transaction, common::ArrayTypeInfo typeInfo,
         common::table_id_t tableID, common::column_id_t columnID);
 
+    metric_func_t getMetricFunction(MetricType metric) const override;
+    batch_metric_func_t getBatchMetricFunction(MetricType metric) const override;
+
     EmbeddingHandle getEmbedding(common::offset_t offset,
         GetEmbeddingsScanState& scanState) const override;
     std::vector<EmbeddingHandle> getEmbeddings(std::span<const common::offset_t> offset,
         GetEmbeddingsScanState& scanState) const override;
+    void computeDistances(const EmbeddingHandle& embedding,
+        std::span<const common::offset_t> offsets, const batch_metric_func_t& metricFunc,
+        GetEmbeddingsScanState& scanState, double* distances) const override;
 
     std::unique_ptr<GetEmbeddingsScanState> constructScanState(
         transaction::Transaction* transaction = nullptr) const override;
 
 private:
+    bool hasFloatViews() const {
+        return info.typeInfo.getChildType().getLogicalTypeID() == common::LogicalTypeID::FLOAT;
+    }
+    void initFloatViews();
+
+private:
     storage::CachedColumn* data;
+    // One per row if the vectors consist of floats. NULL vectors have no values.
+    std::vector<FloatEmbeddingView> floatViews;
 };
 
 class QuantizedInMemEmbeddings final : public HNSWIndexEmbeddings {
@@ -117,6 +138,9 @@ public:
         GetEmbeddingsScanState& scanState) const override;
     std::vector<EmbeddingHandle> getEmbeddings(std::span<const common::offset_t> offset,
         GetEmbeddingsScanState& scanState) const override;
+    void computeDistances(const EmbeddingHandle& embedding,
+        std::span<const common::offset_t> offsets, const batch_metric_func_t& metricFunc,
+        GetEmbeddingsScanState& scanState, double* distances) const override;
     std::unique_ptr<GetEmbeddingsScanState> constructScanState(
         transaction::Transaction* transaction = nullptr) const override;
 

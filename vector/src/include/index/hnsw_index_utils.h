@@ -1,9 +1,11 @@
 #pragma once
 
-#include <concepts>
+#include <functional>
 
 #include "hnsw_config.h"
 #include "storage/table/list_chunk_data.h"
+#include <concepts>
+#include <span>
 
 namespace lbug {
 namespace catalog {
@@ -25,6 +27,9 @@ concept ScalarQuantizationInputType = std::same_as<T, float> || std::same_as<T, 
 template<typename T>
 concept VectorElementType = ScalarQuantizationInputType<T> || std::same_as<T, int8_t>;
 using metric_func_t = std::function<double(const void*, const void*, uint32_t)>;
+// Computes the distances between the first embedding and each of the others.
+using batch_metric_func_t =
+    std::function<void(const void*, std::span<const void* const>, uint32_t, double*)>;
 
 struct QuantizedEmbeddingView {
     const uint8_t* payload;
