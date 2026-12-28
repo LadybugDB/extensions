@@ -148,5 +148,23 @@ TEST(FloatDistanceTest, CosineOfSpecialVectors) {
     EXPECT_EQ(distanceOf(MetricType::Cosine, ones, nan), 0);
 }
 
+TEST(FloatDistanceTest, CosineOfVectorsWithLargeValues) {
+    constexpr float LARGE = 1e20f;
+    const vector_t zero(18, 0);
+    vector_t large = zero;
+    large[0] = LARGE;
+    vector_t orthogonal = zero;
+    orthogonal[17] = LARGE;
+    vector_t parallel = zero;
+    parallel[0] = 1;
+    vector_t diagonal = parallel;
+    diagonal[17] = 1;
+    EXPECT_EQ(distanceOf(MetricType::Cosine, large, large), 0);
+    EXPECT_EQ(distanceOf(MetricType::Cosine, large, zero), 1);
+    EXPECT_EQ(distanceOf(MetricType::Cosine, large, orthogonal), 1);
+    EXPECT_NEAR(distanceOf(MetricType::Cosine, large, parallel), 0, TOLERANCE);
+    EXPECT_NEAR(distanceOf(MetricType::Cosine, large, diagonal), 1 - 1 / std::sqrt(2), TOLERANCE);
+}
+
 } // namespace testing
 } // namespace lbug

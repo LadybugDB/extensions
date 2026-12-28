@@ -139,7 +139,15 @@ FloatEmbeddingView FloatDistance::getView(const float* values, uint32_t dimensio
     const float* const right[BATCH_SIZE] = {values, values, values, values};
     double normSquares[BATCH_SIZE];
     getKernel(MetricType::DotProduct)(values, right, dimension, normSquares);
-    return {values, normSquares[0] > 0 ? 1 / std::sqrt(normSquares[0]) : 0};
+    auto normSquare = normSquares[0];
+    if (std::isinf(normSquare)) {
+        // The kernel adds up floats, which overflow for values that a double can still square.
+        normSquare = 0;
+        for (auto i = 0u; i < dimension; i++) {
+            normSquare += static_cast<double>(values[i]) * values[i];
+        }
+    }
+    return {values, normSquare > 0 ? 1 / std::sqrt(normSquare) : 0};
 }
 
 metric_func_t FloatDistance::getMetricFunction(MetricType metric) {
