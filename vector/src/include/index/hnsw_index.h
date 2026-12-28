@@ -93,7 +93,8 @@ struct VisitedState {
         }
     }
     // Marks the offsets and moves the new ones to the front. Returns the number of new ones. There
-    // is no branch on whether an offset is new, because the CPU cannot predict it.
+    // is no branch on whether an offset is new, because the CPU cannot predict it. Does not grow,
+    // so all offsets have to be below the size.
     uint64_t addAll(std::span<common::offset_t> offsets) {
         uint64_t numNew = 0;
         for (const auto offset : offsets) {

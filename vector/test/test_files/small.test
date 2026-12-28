@@ -615,7 +615,7 @@ embeddings|e_hnsw_index|HNSW|[vec]|True|CALL CREATE_VECTOR_INDEX('embeddings', '
 2|1.414214
 3|2.236068
 
-# Nodes of the upper layer get more neighbours than a vector holds values.
+# Nodes of the upper layer get more neighbours than the 2,048 rows of a value vector.
 -CASE LargeUpperDegree
 -LOAD_DYNAMIC_EXTENSION vector
 -STATEMENT CREATE NODE TABLE tab (id INT64 PRIMARY KEY, vec FLOAT[2]);

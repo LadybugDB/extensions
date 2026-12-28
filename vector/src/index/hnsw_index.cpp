@@ -220,9 +220,13 @@ void InMemHNSWLayer::shrinkForNode(const InMemHNSWLayerInfo& info, InMemHNSWGrap
             remainingPtrs.push_back(nbrPtrs[nbr]);
         }
         info.metricFunc(nbrPtrs[keptNbr], remainingPtrs, info.getDimension(), distances.data());
-        std::erase_if(nbrs, [&](const common::idx_t& nbr) {
-            return info.alpha * distances[&nbr - nbrs.data()] < nbrDistances[nbr];
-        });
+        auto numRemaining = 0u;
+        for (auto i = 0u; i < nbrs.size(); i++) {
+            if (!(info.alpha * distances[i] < nbrDistances[nbrs[i]])) {
+                nbrs[numRemaining++] = nbrs[i];
+            }
+        }
+        nbrs.resize(numRemaining);
     }
     graph->setCSRLength(nodeOffset, numKept);
 }
