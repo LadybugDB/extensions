@@ -1,5 +1,7 @@
 #include "index/hnsw_graph.h"
 
+#include <algorithm>
+#include <array>
 #include <cstring>
 #include <unordered_set>
 
@@ -30,6 +32,16 @@ EmbeddingHandle::EmbeddingHandle(common::offset_t offset, GetEmbeddingsScanState
     }
 }
 
+std::vector<const void*> EmbeddingHandle::getPtrs(std::span<const EmbeddingHandle> embeddings) {
+    std::vector<const void*> ptrs;
+    ptrs.reserve(embeddings.size());
+    for (const auto& embedding : embeddings) {
+        DASSERT(!embedding.isNull());
+        ptrs.push_back(embedding.getPtr());
+    }
+    return ptrs;
+}
+
 EmbeddingHandle::~EmbeddingHandle() {
     if (!isNull() && lifetimeManager) {
         lifetimeManager->reclaimEmbedding(*this);
@@ -54,6 +66,37 @@ metric_func_t HNSWIndexEmbeddings::getMetricFunction(MetricType metric) const {
     return HNSWIndexUtils::getMetricsFunction(metric, info.typeInfo.getChildType());
 }
 
+batch_metric_func_t HNSWIndexEmbeddings::getBatchMetricFunction(MetricType metric) const {
+    return [metricFunc = getMetricFunction(metric)](const void* left,
+               std::span<const void* const> right, uint32_t dimension, double* distances) {
+        for (auto i = 0u; i < right.size(); i++) {
+            distances[i] = metricFunc(left, right[i], dimension);
+        }
+    };
+}
+
+void HNSWIndexEmbeddings::computeDistances(const EmbeddingHandle& embedding,
+    std::span<const common::offset_t> offsets, const batch_metric_func_t& metricFunc,
+    GetEmbeddingsScanState& scanState, double* distances) const {
+    const auto others = getEmbeddings(offsets, scanState);
+    metricFunc(embedding.getPtr(), EmbeddingHandle::getPtrs(others), getDimension(), distances);
+}
+
+// Views are in memory for the whole build, so they need no handles.
+template<typename View>
+static void computeDistancesToViews(const EmbeddingHandle& embedding, const View* views,
+    std::span<const common::offset_t> offsets, const batch_metric_func_t& metricFunc,
+    uint32_t dimension, double* distances) {
+    std::array<const void*, 64> ptrs{};
+    for (auto start = 0u; start < offsets.size(); start += ptrs.size()) {
+        const auto chunk = offsets.subspan(start, std::min(ptrs.size(), offsets.size() - start));
+        for (auto i = 0u; i < chunk.size(); i++) {
+            ptrs[i] = &views[chunk[i]];
+        }
+        metricFunc(embedding.getPtr(), {ptrs.data(), chunk.size()}, dimension, distances + start);
+    }
+}
+
 struct InMemEmbeddingLocalState : GetEmbeddingsScanState {
     explicit InMemEmbeddingLocalState(const CachedColumn* data, const common::LogicalType& type)
         : data(data), type(type) {}
@@ -65,6 +108,19 @@ struct InMemEmbeddingLocalState : GetEmbeddingsScanState {
 
     const CachedColumn* data;
     const common::LogicalType& type;
+};
+
+struct FloatInMemEmbeddingLocalState final : GetEmbeddingsScanState {
+    explicit FloatInMemEmbeddingLocalState(const FloatEmbeddingView* views) : views{views} {}
+
+    void* getEmbeddingPtr(const EmbeddingHandle& handle) override {
+        return const_cast<FloatEmbeddingView*>(&views[handle.offsetInData]);
+    }
+
+    void addEmbedding(const EmbeddingHandle&) override {}
+    void reclaimEmbedding(const EmbeddingHandle&) override {}
+
+    const FloatEmbeddingView* views;
 };
 
 struct QuantizedInMemEmbeddingLocalState : GetEmbeddingsScanState {
@@ -259,10 +315,47 @@ InMemEmbeddings::InMemEmbeddings(transaction::Transaction* transaction,
     } else {
         throw common::RuntimeException("Miss cached column, which should never happen.");
     }
+    if (hasFloatViews()) {
+        initFloatViews();
+    }
+}
+
+void InMemEmbeddings::initFloatViews() {
+    // A chunk has no values for deleted rows at its end, but the build asks for their embeddings
+    // too.
+    floatViews.resize(data->columnChunks.size() * common::StorageConfig::NODE_GROUP_SIZE,
+        FloatEmbeddingView{nullptr, 0});
+    for (auto groupIdx = 0u; groupIdx < data->columnChunks.size(); groupIdx++) {
+        if (data->columnChunks[groupIdx] == nullptr) {
+            continue;
+        }
+        const auto& listChunk = data->columnChunks[groupIdx]->cast<ListChunkData>();
+        const auto values = listChunk.getDataColumnChunk()->getData<float>();
+        const auto startOffset = StorageUtils::getStartOffsetOfNodeGroup(groupIdx);
+        for (auto i = 0u; i < listChunk.getNumValues(); i++) {
+            if (!listChunk.isNull(i)) {
+                floatViews[startOffset + i] = FloatDistance::getView(
+                    values + listChunk.getListStartOffset(i), info.getDimension());
+            }
+        }
+    }
+}
+
+metric_func_t InMemEmbeddings::getMetricFunction(MetricType metric) const {
+    return hasFloatViews() ? FloatDistance::getMetricFunction(metric) :
+                             HNSWIndexEmbeddings::getMetricFunction(metric);
+}
+
+batch_metric_func_t InMemEmbeddings::getBatchMetricFunction(MetricType metric) const {
+    return hasFloatViews() ? FloatDistance::getBatchMetricFunction(metric) :
+                             HNSWIndexEmbeddings::getBatchMetricFunction(metric);
 }
 
 std::unique_ptr<GetEmbeddingsScanState> InMemEmbeddings::constructScanState(
     transaction::Transaction*) const {
+    if (hasFloatViews()) {
+        return std::make_unique<FloatInMemEmbeddingLocalState>(floatViews.data());
+    }
     return std::make_unique<InMemEmbeddingLocalState>(data, info.typeInfo.getChildType());
 }
 
@@ -275,7 +368,8 @@ static bool isNull(common::offset_t offset, CachedColumn* data) {
 
 EmbeddingHandle InMemEmbeddings::getEmbedding(common::offset_t offset,
     GetEmbeddingsScanState& scanState) const {
-    if (isNull(offset, data)) {
+    if (hasFloatViews() ? offset >= floatViews.size() || floatViews[offset].values == nullptr :
+                          isNull(offset, data)) {
         return EmbeddingHandle::createNullHandle();
     }
     return EmbeddingHandle{offset, &scanState};
@@ -289,6 +383,17 @@ std::vector<EmbeddingHandle> InMemEmbeddings::getEmbeddings(
         ret.push_back(getEmbedding(offset, scanState));
     }
     return ret;
+}
+
+void InMemEmbeddings::computeDistances(const EmbeddingHandle& embedding,
+    std::span<const common::offset_t> offsets, const batch_metric_func_t& metricFunc,
+    GetEmbeddingsScanState& scanState, double* distances) const {
+    if (hasFloatViews()) {
+        computeDistancesToViews(embedding, floatViews.data(), offsets, metricFunc, getDimension(),
+            distances);
+    } else {
+        HNSWIndexEmbeddings::computeDistances(embedding, offsets, metricFunc, scanState, distances);
+    }
 }
 
 template<ScalarQuantizationInputType T>
@@ -408,6 +513,13 @@ std::vector<EmbeddingHandle> QuantizedInMemEmbeddings::getEmbeddings(
     return ret;
 }
 
+void QuantizedInMemEmbeddings::computeDistances(const EmbeddingHandle& embedding,
+    std::span<const common::offset_t> offsets, const batch_metric_func_t& metricFunc,
+    GetEmbeddingsScanState&, double* distances) const {
+    computeDistancesToViews(embedding, views.data(), offsets, metricFunc, getDimension(),
+        distances);
+}
+
 metric_func_t QuantizedInMemEmbeddings::getMetricFunction(MetricType metric) const {
     return HNSWIndexUtils::getQuantizedCachedMetricsFunction(metric, quantization);
 }
@@ -519,6 +631,20 @@ void CachedQuantizedColumn::setQuantizedRecord(common::offset_t offset, uint8_t 
     views[offset] = QuantizedEmbeddingView{dst, scales[offset], normSqs[offset]};
 }
 
+void CachedQuantizedColumn::prefetch(common::offset_t offset) const {
+#if defined(__GNUC__)
+    static constexpr uint64_t CACHE_LINE_BYTES = 64;
+    // The hardware prefetcher loads the rest of a longer payload.
+    static constexpr uint64_t MAX_PREFETCH_BYTES = 8 * CACHE_LINE_BYTES;
+    const auto payload = payloadDataPtr + offset * strideBytes;
+    for (auto i = 0u; i < std::min(payloadBytes, MAX_PREFETCH_BYTES); i += CACHE_LINE_BYTES) {
+        __builtin_prefetch(payload + i);
+    }
+#else
+    (void)offset;
+#endif
+}
+
 CachedQuantizedEmbeddings::CachedQuantizedEmbeddings(common::ArrayTypeInfo typeInfo,
     storage::NodeTable& sourceTable, std::shared_ptr<CachedQuantizedColumn> cachedColumn,
     QuantizationType quantization)
@@ -545,6 +671,12 @@ EmbeddingHandle CachedQuantizedEmbeddings::getEmbedding(common::offset_t offset,
         return EmbeddingHandle::createNullHandle();
     }
     return EmbeddingHandle{offset, &scanState};
+}
+
+void CachedQuantizedEmbeddings::prefetch(common::offset_t offset) const {
+    if (offset < cachedColumn->getNumNodes()) {
+        cachedColumn->prefetch(offset);
+    }
 }
 
 metric_func_t CachedQuantizedEmbeddings::getMetricFunction(MetricType metric) const {
@@ -703,29 +835,26 @@ std::unique_ptr<GetEmbeddingsScanState> OnDiskEmbeddings::constructScanState(
 EmbeddingHandle OnDiskEmbeddings::getEmbedding(common::offset_t offset,
     GetEmbeddingsScanState& embeddingScanState) const {
     auto& onDiskScanState = embeddingScanState.cast<OnDiskEmbeddingScanState>();
-    auto& scanState = onDiskScanState.getScanState();
     auto* scanTransaction = onDiskScanState.getTransaction();
     if (!nodeTable.isVisibleNoLock(scanTransaction, offset)) {
         return EmbeddingHandle::createNullHandle();
     }
+    const auto isUncommitted = scanTransaction->isUnCommitted(nodeTable, offset);
+    auto& scanState = isUncommitted ? onDiskScanState.getScanState() :
+                                      onDiskScanState.getCommittedScanState(
+                                          StorageUtils::getNodeGroupIdx(offset));
+    if (isUncommitted) {
+        const auto nodeGroupIdx =
+            StorageUtils::getNodeGroupIdx(scanTransaction->getLocalRowIdx(nodeTable, offset));
+        if (scanState.source != TableScanSource::UNCOMMITTED ||
+            scanState.nodeGroupIdx != nodeGroupIdx) {
+            scanState.source = TableScanSource::UNCOMMITTED;
+            scanState.nodeGroupIdx = nodeGroupIdx;
+            nodeTable.initScanState(scanTransaction, scanState);
+        }
+    }
     scanState.nodeIDVector->setValue(0, common::internalID_t{offset, nodeTable.getTableID()});
     scanState.nodeIDVector->state->getSelVectorUnsafe().setToUnfiltered(1);
-    const auto source = scanState.source;
-    const auto nodeGroupIdx = scanState.nodeGroupIdx;
-    if (scanTransaction->isUnCommitted(nodeTable, offset)) {
-        scanState.source = TableScanSource::UNCOMMITTED;
-        scanState.nodeGroupIdx =
-            StorageUtils::getNodeGroupIdx(scanTransaction->getLocalRowIdx(nodeTable, offset));
-    } else {
-        scanState.source = TableScanSource::COMMITTED;
-        scanState.nodeGroupIdx = StorageUtils::getNodeGroupIdx(offset);
-    }
-    if (source == scanState.source && nodeGroupIdx == scanState.nodeGroupIdx) {
-        // If the scan state is already initialized for the same source and node group, we can skip
-        // re-initialization.
-    } else {
-        nodeTable.initScanState(scanTransaction, scanState);
-    }
     const auto result = nodeTable.lookup<false>(scanTransaction, scanState);
     DASSERT(scanState.outputVectors.size() == 1 &&
             scanState.outputVectors[0]->state->getSelVector()[0] == 0);
@@ -789,7 +918,8 @@ std::vector<EmbeddingHandle> OnDiskEmbeddings::getEmbeddings(
 OnDiskEmbeddingScanState::OnDiskEmbeddingScanState(transaction::Transaction* transaction,
     MemoryManager* mm, NodeTable& nodeTable, common::column_id_t columnID,
     common::offset_t embeddingDim)
-    : transaction(transaction), embeddingDim(embeddingDim) {
+    : transaction(transaction), nodeTable(nodeTable), columnID(columnID),
+      embeddingDim(embeddingDim) {
     std::vector columnIDs{columnID};
     // The first ValueVector in scanChunk is reserved for nodeIDs.
     std::vector<common::LogicalType> types;
@@ -800,6 +930,23 @@ OnDiskEmbeddingScanState::OnDiskEmbeddingScanState(transaction::Transaction* tra
     scanState = std::make_unique<NodeTableScanState>(&scanChunk.getValueVectorMutable(0),
         outVectors, scanChunk.state);
     scanState->setToTable(transaction, &nodeTable, std::move(columnIDs));
+}
+
+NodeTableScanState& OnDiskEmbeddingScanState::getCommittedScanState(
+    common::node_group_idx_t nodeGroupIdx) {
+    auto& state = committedScanStates[nodeGroupIdx % NUM_COMMITTED_SCAN_STATES];
+    if (!state) {
+        // All scan states read into the same vectors.
+        state = std::make_unique<NodeTableScanState>(&scanChunk.getValueVectorMutable(0),
+            std::vector{&scanChunk.getValueVectorMutable(1)}, scanChunk.state);
+        state->setToTable(transaction, &nodeTable, {columnID});
+        state->source = TableScanSource::COMMITTED;
+    } else if (state->nodeGroupIdx == nodeGroupIdx) {
+        return *state;
+    }
+    state->nodeGroupIdx = nodeGroupIdx;
+    nodeTable.initScanState(transaction, *state);
+    return *state;
 }
 
 void* OnDiskEmbeddingScanState::getEmbeddingPtr(const EmbeddingHandle& handle) {
@@ -861,6 +1008,18 @@ struct TypedCompressedView final : CompressedOffsetsView {
 
     common::offset_t getNodeOffsetAtomic(common::offset_t idx) const override {
         return dstNodes[idx].load(std::memory_order_relaxed);
+    }
+
+    void getNodeOffsets(common::offset_t startIdx, common::offset_t numOffsets,
+        std::vector<common::offset_t>& nodeOffsets) const override {
+        nodeOffsets.clear();
+        for (const auto& dstNode : dstNodes.subspan(startIdx, numOffsets)) {
+            const auto nodeOffset = dstNode.load(std::memory_order_relaxed);
+            if (nodeOffset == invalidOffset) {
+                break;
+            }
+            nodeOffsets.push_back(nodeOffset);
+        }
     }
 
     void setNodeOffsetAtomic(common::offset_t idx, common::offset_t nodeOffset) override {

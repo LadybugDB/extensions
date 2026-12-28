@@ -1,6 +1,8 @@
 #include "index/hnsw_index.h"
 
+#include <algorithm>
 #include <mutex>
+#include <numeric>
 #include <unordered_set>
 
 #include "catalog/catalog.h"
@@ -36,16 +38,35 @@ InMemHNSWLayer::InMemHNSWLayer(MemoryManager* mm, InMemHNSWLayerInfo info)
     graph = std::make_unique<InMemHNSWGraph>(mm, info.numNodes, info.degreeThresholdToShrink);
 }
 
+// Returns the offsets themselves if they are the same in the graph and in the table.
+static std::span<const common::offset_t> getNodeOffsetsInTable(
+    const NodeToHNSWGraphOffsetMap& offsetMap, std::span<const common::offset_t> offsetsInGraph,
+    std::vector<common::offset_t>& buffer) {
+    if (offsetMap.isTrivialMapping()) {
+        return offsetsInGraph;
+    }
+    buffer.clear();
+    for (const auto offsetInGraph : offsetsInGraph) {
+        buffer.push_back(offsetMap.graphToNodeOffset(offsetInGraph));
+    }
+    return buffer;
+}
+
 std::vector<EmbeddingHandle> InMemHNSWLayerInfo::getEmbeddings(
     std::span<const common::offset_t> offsetsInGraph, GetEmbeddingsScanState& scanState) const {
-    std::vector<common::offset_t> offsets;
-    offsets.reserve(offsetsInGraph.size());
-    for (size_t i = 0; i < offsetsInGraph.size(); ++i) {
-        auto& offsetInGraph = offsetsInGraph[i];
-        DASSERT(offsetInGraph < numNodes);
-        offsets.push_back(offsetMap.graphToNodeOffset(offsetInGraph));
-    }
-    return embeddings->getEmbeddings(offsets, scanState);
+    std::vector<common::offset_t> buffer;
+    return embeddings->getEmbeddings(getNodeOffsetsInTable(offsetMap, offsetsInGraph, buffer),
+        scanState);
+}
+
+void InMemHNSWLayerInfo::computeDistances(const EmbeddingHandle& embedding,
+    std::span<const common::offset_t> offsetsInGraph, GetEmbeddingsScanState& scanState,
+    std::vector<double>& distances) const {
+    std::vector<common::offset_t> buffer;
+    distances.resize(offsetsInGraph.size());
+    embeddings->computeDistances(embedding,
+        getNodeOffsetsInTable(offsetMap, offsetsInGraph, buffer), metricFunc, scanState,
+        distances.data());
 }
 
 void InMemHNSWLayer::insert(common::offset_t offset, common::offset_t entryPoint_,
@@ -69,17 +90,6 @@ void InMemHNSWLayer::insert(common::offset_t offset, common::offset_t entryPoint
     }
 }
 
-static decltype(auto) getNodeOffsets(const compressed_offsets_t& nodes) {
-    std::vector<common::offset_t> nbrOffsets;
-    for (const auto nodeOffset : nodes) {
-        if (nodeOffset == common::INVALID_OFFSET) {
-            break;
-        }
-        nbrOffsets.push_back(nodeOffset);
-    }
-    return nbrOffsets;
-}
-
 common::offset_t InMemHNSWLayer::searchNN(const EmbeddingHandle& queryVector,
     common::offset_t entryNode, GetEmbeddingsScanState& scanState) const {
     auto currentNodeOffset = entryNode;
@@ -88,24 +98,21 @@ common::offset_t InMemHNSWLayer::searchNN(const EmbeddingHandle& queryVector,
     }
     double lastMinDist = std::numeric_limits<double>::max();
 
-    const auto currNodeVector = info.getEmbedding(currentNodeOffset, scanState);
-    auto minDist =
-        info.metricFunc(queryVector.getPtr(), currNodeVector.getPtr(), info.getDimension());
+    std::vector<double> distances;
+    info.computeDistances(queryVector, {&currentNodeOffset, 1}, scanState, distances);
+    auto minDist = distances[0];
 
+    std::vector<common::offset_t> nbrOffsets;
     DASSERT(lastMinDist >= 0);
     DASSERT(minDist >= 0);
     while (minDist < lastMinDist) {
         lastMinDist = minDist;
-        auto nbrOffsets = getNodeOffsets(graph->getNeighbors(currentNodeOffset));
-        auto nbrVectors = info.getEmbeddings(nbrOffsets, scanState);
-        DASSERT(nbrOffsets.size() == nbrVectors.size());
+        graph->getNeighbors(currentNodeOffset, nbrOffsets);
+        info.computeDistances(queryVector, nbrOffsets, scanState, distances);
         for (common::offset_t i = 0; i < nbrOffsets.size(); ++i) {
-            const auto nbrOffset = nbrOffsets[i];
-            const auto* nbrVector = nbrVectors[i].getPtr();
-            const auto dist = info.metricFunc(queryVector.getPtr(), nbrVector, info.getDimension());
-            if (dist < minDist) {
-                minDist = dist;
-                currentNodeOffset = nbrOffset;
+            if (distances[i] < minDist) {
+                minDist = distances[i];
+                currentNodeOffset = nbrOffsets[i];
             }
         }
     }
@@ -119,18 +126,19 @@ void InMemHNSWLayer::insertRel(common::offset_t srcNode, common::offset_t dstNod
     DASSERT(srcNode < info.numNodes);
     graph->setDstNode(srcNode * info.degreeThresholdToShrink + currentLen, dstNode);
     if (currentLen == info.degreeThresholdToShrink - 1) {
-        shrinkForNode(info, graph.get(), srcNode, currentLen, scanState);
+        shrinkForNode(info, graph.get(), srcNode, scanState);
     }
 }
 
-static void processEntryNodeInKNNSearch(const EmbeddingHandle& queryVector,
-    const EmbeddingHandle& entryVector, common::offset_t entryNode, VisitedState& visited,
-    const metric_func_t& metricFunc, uint64_t dimension, min_node_priority_queue_t& candidates,
-    max_node_priority_queue_t& result) {
-    auto dist = metricFunc(queryVector.getPtr(), entryVector.getPtr(), dimension);
-    candidates.push({entryNode, dist});
-    result.push({entryNode, dist});
-    visited.add(entryNode);
+static void addToKNNSearch(const NodeWithDistance& node, uint64_t ef,
+    min_node_priority_queue_t& candidates, max_node_priority_queue_t& result) {
+    if (result.size() < ef || node.distance < result.top().distance) {
+        if (result.size() >= ef) {
+            result.pop();
+        }
+        result.push(node);
+        candidates.push(node);
+    }
 }
 
 static void processNbrNodeInKNNSearch(const EmbeddingHandle& queryVector,
@@ -142,13 +150,7 @@ static void processNbrNodeInKNNSearch(const EmbeddingHandle& queryVector,
         return;
     }
     auto dist = metricFunc(queryVector.getPtr(), nbrVector.getPtr(), dimension);
-    if (result.size() < ef || dist < result.top().distance) {
-        if (result.size() >= ef) {
-            result.pop();
-        }
-        result.push({nbrOffset, dist});
-        candidates.push({nbrOffset, dist});
-    }
+    addToKNNSearch({nbrOffset, dist}, ef, candidates, result);
 }
 
 static bool isBruteForceSearch(const QueryHNSWConfig& config) {
@@ -162,11 +164,13 @@ std::vector<NodeWithDistance> InMemHNSWLayer::searchKNN(const EmbeddingHandle& q
     max_node_priority_queue_t result;
     visited.reset();
 
-    const auto entryVector = info.getEmbedding(entryNode, scanState);
-    processEntryNodeInKNNSearch(queryVector, entryVector, entryNode, visited, info.metricFunc,
-        info.getDimension(), candidates, result);
-
     const auto ef = std::max(k, configuredEf);
+    std::vector<double> distances;
+    info.computeDistances(queryVector, {&entryNode, 1}, scanState, distances);
+    addToKNNSearch({entryNode, distances[0]}, ef, candidates, result);
+    visited.add(entryNode);
+
+    std::vector<common::offset_t> nbrOffsets;
     while (!candidates.empty()) {
         auto [candidate, candidateDist] = candidates.top();
         // Break here if adding closestNode to result will exceed efs or not improve the results.
@@ -174,89 +178,57 @@ std::vector<NodeWithDistance> InMemHNSWLayer::searchKNN(const EmbeddingHandle& q
             break;
         }
         candidates.pop();
-        auto nbrOffsets = getNodeOffsets(graph->getNeighbors(candidate));
-        auto nbrVectors = info.getEmbeddings(nbrOffsets, scanState);
+        graph->getNeighbors(candidate, nbrOffsets);
+        nbrOffsets.resize(visited.addAll(nbrOffsets));
+        info.computeDistances(queryVector, nbrOffsets, scanState, distances);
         for (common::offset_t i = 0; i < nbrOffsets.size(); ++i) {
-            const auto nbrOffset = nbrOffsets[i];
-            if (!visited.contains(nbrOffset)) {
-                processNbrNodeInKNNSearch(queryVector, nbrVectors[i], nbrOffset, ef, visited,
-                    info.metricFunc, info.getDimension(), candidates, result);
-            }
+            addToKNNSearch({nbrOffsets[i], distances[i]}, ef, candidates, result);
         }
     }
     return HNSWIndex::popTopK(result, k);
 }
 
-struct NodeWithDistanceAndEmbedding {
-    NodeWithDistanceAndEmbedding(common::offset_t nodeOffset, double_t dist,
-        EmbeddingHandle embedding)
-        : node(nodeOffset, dist), embedding(std::move(embedding)) {}
-    NodeWithDistance node;
-    EmbeddingHandle embedding;
-
-    common::offset_t getNodeOffset() const { return node.nodeOffset; }
-    double_t getDist() const { return node.distance; }
-};
-
-static std::vector<NodeWithDistanceAndEmbedding> populateNeighbours(const InMemHNSWLayerInfo& info,
-    InMemHNSWGraph* graph, common::offset_t nodeOffset, common::length_t numNbrs,
-    GetEmbeddingsScanState& scanState) {
-    std::vector<NodeWithDistanceAndEmbedding> nbrs;
-    const auto vector = info.getEmbedding(nodeOffset, scanState);
-    const auto neighbors = graph->getNeighbors(nodeOffset);
-    auto nbrOffsets = getNodeOffsets(neighbors);
-    auto nbrVectors = info.getEmbeddings(nbrOffsets, scanState);
-    nbrs.reserve(numNbrs);
-    for (common::offset_t i = 0; i < nbrOffsets.size(); ++i) {
-        const auto nbrOffset = nbrOffsets[i];
-        auto& nbrVector = nbrVectors[i];
-        const auto dist = info.metricFunc(vector.getPtr(), nbrVector.getPtr(), info.getDimension());
-        nbrs.emplace_back(nbrOffset, dist, std::move(nbrVector));
-    }
-    return nbrs;
-}
-
-template<typename Embedding>
-static bool checkEmbeddingValidity(const std::vector<NodeWithDistanceAndEmbedding>& nbrs,
-    common::idx_t nbrIdx, Embedding& embeddings, GetEmbeddingsScanState& scanState) {
-    const auto tmpEmbedding = embeddings.getEmbedding(nbrs[nbrIdx].getNodeOffset(), scanState);
-    return std::memcmp(nbrs[nbrIdx].embedding.getPtr(), tmpEmbedding.getPtr(),
-               embeddings.getDimension()) == 0;
-}
-
 void InMemHNSWLayer::shrinkForNode(const InMemHNSWLayerInfo& info, InMemHNSWGraph* graph,
-    common::offset_t nodeOffset, common::length_t numNbrs, GetEmbeddingsScanState& scanState) {
-    auto nbrs = populateNeighbours(info, graph, nodeOffset, numNbrs, scanState);
-    std::ranges::sort(nbrs,
-        [](const NodeWithDistanceAndEmbedding& l, const NodeWithDistanceAndEmbedding& r) {
-            return l.getDist() < r.getDist();
-        });
-    std::vector<common::idx_t> keptNbrs;
-    DASSERT(info.maxDegree >= 0);
-    const auto maxDegree = static_cast<decltype(keptNbrs)::size_type>(info.maxDegree);
-    keptNbrs.reserve(maxDegree);
-    for (auto i = 0u; i < nbrs.size(); i++) {
-        bool keepNbr = true;
-        for (const auto j : keptNbrs) {
-            DASSERT(checkEmbeddingValidity(nbrs, i, info, scanState));
-            DASSERT(checkEmbeddingValidity(nbrs, j, info, scanState));
-            const auto dist = info.metricFunc(nbrs[i].embedding.getPtr(),
-                nbrs[j].embedding.getPtr(), info.getDimension());
-            if (info.alpha * dist < nbrs[i].getDist()) {
-                keepNbr = false;
-                break;
-            }
-        }
-        if (keepNbr) {
-            const auto startCSROffset = nodeOffset * info.degreeThresholdToShrink;
-            graph->setDstNode(startCSROffset + keptNbrs.size(), nbrs[i].getNodeOffset());
-            keptNbrs.push_back(i);
-        }
-        if (keptNbrs.size() == maxDegree) {
+    common::offset_t nodeOffset, GetEmbeddingsScanState& scanState) {
+    const auto embedding = info.getEmbedding(nodeOffset, scanState);
+    std::vector<common::offset_t> nbrOffsets;
+    graph->getNeighbors(nodeOffset, nbrOffsets);
+    const auto nbrEmbeddings = info.getEmbeddings(nbrOffsets, scanState);
+    const auto nbrPtrs = EmbeddingHandle::getPtrs(nbrEmbeddings);
+    std::vector<double> nbrDistances(nbrOffsets.size());
+    info.metricFunc(embedding.getPtr(), nbrPtrs, info.getDimension(), nbrDistances.data());
+    std::vector<common::idx_t> nbrs(nbrOffsets.size());
+    std::iota(nbrs.begin(), nbrs.end(), 0);
+    std::ranges::sort(nbrs, {}, [&](common::idx_t i) { return nbrDistances[i]; });
+
+    // Repeatedly keep the closest neighbour and drop those that are closer to it than to the node.
+    std::vector<const void*> remainingPtrs;
+    std::vector<double> distances(nbrs.size());
+    const auto startCSROffset = nodeOffset * info.degreeThresholdToShrink;
+    int64_t numKept = 0;
+    while (!nbrs.empty()) {
+        const auto keptNbr = nbrs.front();
+        nbrs.erase(nbrs.begin());
+        graph->setDstNode(startCSROffset + numKept, nbrOffsets[keptNbr]);
+        numKept++;
+        if (numKept == info.maxDegree) {
             break;
         }
+
+        remainingPtrs.clear();
+        for (const auto nbr : nbrs) {
+            remainingPtrs.push_back(nbrPtrs[nbr]);
+        }
+        info.metricFunc(nbrPtrs[keptNbr], remainingPtrs, info.getDimension(), distances.data());
+        auto numRemaining = 0u;
+        for (auto i = 0u; i < nbrs.size(); i++) {
+            if (!(info.alpha * distances[i] < nbrDistances[nbrs[i]])) {
+                nbrs[numRemaining++] = nbrs[i];
+            }
+        }
+        nbrs.resize(numRemaining);
     }
-    graph->setCSRLength(nodeOffset, keptNbrs.size());
+    graph->setCSRLength(nodeOffset, numKept);
 }
 
 void InMemHNSWLayer::finalizeNodeGroup(common::node_group_idx_t nodeGroupIdx,
@@ -275,7 +247,7 @@ void InMemHNSWLayer::finalizeNodeGroup(common::node_group_idx_t nodeGroupIdx,
         if (numNbrs <= info.maxDegree) {
             continue;
         }
-        shrinkForNode(info, graph.get(), offsetInGraph, numNbrs, scanState);
+        shrinkForNode(info, graph.get(), offsetInGraph, scanState);
     }
 }
 
@@ -369,7 +341,7 @@ InMemHNSWIndex::InMemHNSWIndex(const main::ClientContext* context, IndexInfo ind
     lowerGraphSelectionMap = std::make_unique<NodeToHNSWGraphOffsetMap>(numNodes);
     upperGraphSelectionMap =
         std::make_unique<NodeToHNSWGraphOffsetMap>(numNodes, upperLayerSelectionMask.get());
-    auto inMemMetricFunc = embeddings->getMetricFunction(this->config.metric);
+    auto inMemMetricFunc = embeddings->getBatchMetricFunction(this->config.metric);
     lowerLayer = std::make_unique<InMemHNSWLayer>(MemoryManager::Get(*context),
         InMemHNSWLayerInfo{numNodes, embeddings.get(), inMemMetricFunc,
             getDegreeThresholdToShrink(this->config.ml), this->config.ml, this->config.alpha,
@@ -938,6 +910,10 @@ common::offset_t OnDiskHNSWIndex::searchNNInUpperLayer(const EmbeddingHandle& qu
         minDist = searchState.metricFunc(queryVector.getPtr(), currNodeVector.getPtr(),
             embeddings->getDimension());
     }
+    // A neighbour that was compared before cannot be closer than the current node.
+    auto& visited = searchState.visited;
+    visited.reset();
+    visited.add(currentNodeOffset);
     const auto scanState = searchState.upperGraph->prepareRelScan(*searchState.upperRelTableEntry,
         hnswStorageInfo.upperRelTableID, indexInfo.tableID, {} /* relProperties */);
     while (minDist < lastMinDist) {
@@ -947,6 +923,10 @@ common::offset_t OnDiskHNSWIndex::searchNNInUpperLayer(const EmbeddingHandle& qu
         for (const auto neighborChunk : neighborItr) {
             neighborChunk.forEach([&](auto neighbors, auto, auto i) {
                 auto neighbor = neighbors[i];
+                if (visited.contains(neighbor.offset)) {
+                    return;
+                }
+                visited.add(neighbor.offset);
                 const auto nbrVector =
                     embeddings->getEmbedding(neighbor.offset, *searchState.embeddingScanState);
                 if (!nbrVector.isNull()) {
@@ -1131,6 +1111,12 @@ void OnDiskHNSWIndex::oneHopSearch(const EmbeddingHandle& queryVector,
     graph::Graph::EdgeIterator& nbrItr, HNSWSearchState& searchState,
     min_node_priority_queue_t& candidates, max_node_priority_queue_t& results) const {
     for (const auto neighborChunk : nbrItr) {
+        neighborChunk.forEach([&](auto neighbors, auto, auto i) {
+            const auto offset = neighbors[i].offset;
+            if (!searchState.visited.contains(offset) && searchState.isMasked(offset)) {
+                searchState.embeddings->prefetch(offset);
+            }
+        });
         neighborChunk.forEach([&](auto neighbors, auto, auto i) {
             const auto nbr = neighbors[i];
             if (!searchState.visited.contains(nbr.offset) && searchState.isMasked(nbr.offset)) {
@@ -1433,6 +1419,26 @@ void OnDiskHNSWIndex::createRels(Transaction* transaction, common::offset_t offs
                            insertState.lowerNodesToShrink.insert(offset);
         }
     }
+}
+
+struct NodeWithDistanceAndEmbedding {
+    NodeWithDistanceAndEmbedding(common::offset_t nodeOffset, double_t dist,
+        EmbeddingHandle embedding)
+        : node(nodeOffset, dist), embedding(std::move(embedding)) {}
+    NodeWithDistance node;
+    EmbeddingHandle embedding;
+
+    common::offset_t getNodeOffset() const { return node.nodeOffset; }
+    double_t getDist() const { return node.distance; }
+};
+
+template<typename Embedding>
+static bool checkEmbeddingValidity(const std::vector<NodeWithDistanceAndEmbedding>& nbrs,
+    common::idx_t nbrIdx, Embedding& embeddings, GetEmbeddingsScanState& scanState) {
+    const auto tmpEmbedding = embeddings.getEmbedding(nbrs[nbrIdx].getNodeOffset(), scanState);
+    const auto embedding = nbrs[nbrIdx].embedding.getPtr();
+    return embedding == tmpEmbedding.getPtr() ||
+           std::memcmp(embedding, tmpEmbedding.getPtr(), embeddings.getDimension()) == 0;
 }
 
 void OnDiskHNSWIndex::shrinkForNode(Transaction* transaction, common::offset_t offset,

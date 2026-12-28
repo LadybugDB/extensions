@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <bitset>
 #include <cmath>
 #include <format>
@@ -7,6 +8,7 @@
 #include <unordered_map>
 
 #include "common/data_chunk/data_chunk.h"
+#include "index/float_distance.h"
 #include "index/hnsw_index_utils.h"
 #include "processor/operator/base_partitioner_shared_state.h"
 #include "storage/buffer_manager/memory_manager.h"
@@ -64,6 +66,7 @@ struct EmbeddingHandle {
 
     void* getPtr() const { return isNull() ? nullptr : lifetimeManager->getEmbeddingPtr(*this); }
     bool isNull() const { return offsetInData == common::INVALID_OFFSET; }
+    static std::vector<const void*> getPtrs(std::span<const EmbeddingHandle> embeddings);
     static EmbeddingHandle createNullHandle() { return EmbeddingHandle{common::INVALID_OFFSET}; }
 
     common::offset_t offsetInData;
@@ -79,9 +82,17 @@ public:
         GetEmbeddingsScanState& scanState) const = 0;
     virtual std::vector<EmbeddingHandle> getEmbeddings(std::span<const common::offset_t> offset,
         GetEmbeddingsScanState& scanState) const = 0;
+    // Computes the distances between an embedding and those at the offsets, which must not be NULL.
+    virtual void computeDistances(const EmbeddingHandle& embedding,
+        std::span<const common::offset_t> offsets, const batch_metric_func_t& metricFunc,
+        GetEmbeddingsScanState& scanState, double* distances) const;
+
+    // Asks the CPU to load an embedding that is compared soon.
+    virtual void prefetch(common::offset_t) const {}
 
     common::length_t getDimension() const { return info.getDimension(); }
     virtual metric_func_t getMetricFunction(MetricType metric) const;
+    virtual batch_metric_func_t getBatchMetricFunction(MetricType metric) const;
     virtual std::unique_ptr<GetEmbeddingsScanState> constructScanState(
         transaction::Transaction* transaction = nullptr) const = 0;
 
@@ -94,16 +105,30 @@ public:
     InMemEmbeddings(transaction::Transaction* transaction, common::ArrayTypeInfo typeInfo,
         common::table_id_t tableID, common::column_id_t columnID);
 
+    metric_func_t getMetricFunction(MetricType metric) const override;
+    batch_metric_func_t getBatchMetricFunction(MetricType metric) const override;
+
     EmbeddingHandle getEmbedding(common::offset_t offset,
         GetEmbeddingsScanState& scanState) const override;
     std::vector<EmbeddingHandle> getEmbeddings(std::span<const common::offset_t> offset,
         GetEmbeddingsScanState& scanState) const override;
+    void computeDistances(const EmbeddingHandle& embedding,
+        std::span<const common::offset_t> offsets, const batch_metric_func_t& metricFunc,
+        GetEmbeddingsScanState& scanState, double* distances) const override;
 
     std::unique_ptr<GetEmbeddingsScanState> constructScanState(
         transaction::Transaction* transaction = nullptr) const override;
 
 private:
+    bool hasFloatViews() const {
+        return info.typeInfo.getChildType().getLogicalTypeID() == common::LogicalTypeID::FLOAT;
+    }
+    void initFloatViews();
+
+private:
     storage::CachedColumn* data;
+    // One per row if the vectors consist of floats. NULL vectors have no values.
+    std::vector<FloatEmbeddingView> floatViews;
 };
 
 class QuantizedInMemEmbeddings final : public HNSWIndexEmbeddings {
@@ -116,6 +141,9 @@ public:
         GetEmbeddingsScanState& scanState) const override;
     std::vector<EmbeddingHandle> getEmbeddings(std::span<const common::offset_t> offset,
         GetEmbeddingsScanState& scanState) const override;
+    void computeDistances(const EmbeddingHandle& embedding,
+        std::span<const common::offset_t> offsets, const batch_metric_func_t& metricFunc,
+        GetEmbeddingsScanState& scanState, double* distances) const override;
     std::unique_ptr<GetEmbeddingsScanState> constructScanState(
         transaction::Transaction* transaction = nullptr) const override;
 
@@ -145,6 +173,7 @@ public:
     DELETE_BOTH_COPY(CachedQuantizedColumn);
 
     bool isNull(common::offset_t offset) const { return nullMask[offset] != 0; }
+    void prefetch(common::offset_t offset) const;
     const QuantizedEmbeddingView* getViews() const { return views.data(); }
     common::offset_t getNumNodes() const { return nullMask.size(); }
 
@@ -175,6 +204,7 @@ public:
     std::unique_ptr<GetEmbeddingsScanState> constructScanState(
         transaction::Transaction* transaction = nullptr) const override;
     metric_func_t getMetricFunction(MetricType metric) const override;
+    void prefetch(common::offset_t offset) const override;
 
 private:
     QuantizationType quantization;
@@ -226,11 +256,23 @@ public:
 
     transaction::Transaction* getTransaction() const { return transaction; }
     storage::NodeTableScanState& getScanState() { return *scanState; }
+    storage::NodeTableScanState& getCommittedScanState(common::node_group_idx_t nodeGroupIdx);
     common::DataChunk& getScanChunk() { return scanChunk; }
 
 private:
+    // A scan state describes every segment of the column in its node group, which can take a few
+    // megabytes for long vectors.
+    static constexpr uint64_t NUM_COMMITTED_SCAN_STATES = 64;
+
     transaction::Transaction* transaction;
+    storage::NodeTable& nodeTable;
+    common::column_id_t columnID;
     std::unique_ptr<storage::NodeTableScanState> scanState;
+    // The neighbours in the graph are spread over the node groups, and initializing a scan state
+    // takes much longer than a lookup. The state of a node group is kept at its index modulo the
+    // size.
+    std::array<std::unique_ptr<storage::NodeTableScanState>, NUM_COMMITTED_SCAN_STATES>
+        committedScanStates;
     common::DataChunk scanChunk;
 
     // Used for managing used space in the output list data vector
@@ -311,6 +353,9 @@ struct CompressedOffsetsView {
     virtual ~CompressedOffsetsView() = default;
 
     virtual common::offset_t getNodeOffsetAtomic(common::offset_t csrOffset) const = 0;
+    // Stops at the first invalid offset.
+    virtual void getNodeOffsets(common::offset_t startCSROffset, common::offset_t numOffsets,
+        std::vector<common::offset_t>& nodeOffsets) const = 0;
     virtual void setNodeOffsetAtomic(common::offset_t csrOffset, common::offset_t nodeID) = 0;
     common::offset_t at(common::offset_t offset) const { return getNodeOffsetAtomic(offset); };
 
@@ -338,6 +383,11 @@ public:
     }
     common::offset_t getNodeOffset(common::offset_t csrOffset) const {
         return view->getNodeOffsetAtomic(csrOffset);
+    }
+
+    void getNodeOffsets(common::offset_t startCSROffset, common::offset_t numOffsets,
+        std::vector<common::offset_t>& nodeOffsets) const {
+        view->getNodeOffsets(startCSROffset, numOffsets, nodeOffsets);
     }
 
 private:
@@ -371,6 +421,10 @@ public:
         DASSERT(numNbrs <= maxDegree);
         DASSERT(nodeOffset < numNodes);
         return dstNodes.getNeighbors(nodeOffset, maxDegree, numNbrs);
+    }
+
+    void getNeighbors(common::offset_t nodeOffset, std::vector<common::offset_t>& neighbors) const {
+        dstNodes.getNodeOffsets(nodeOffset * maxDegree, getCSRLength(nodeOffset), neighbors);
     }
 
     common::length_t getMaxDegree() const { return maxDegree; }

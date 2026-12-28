@@ -782,5 +782,76 @@ TEST_F(ApiTest, PrepareVectorKTest) {
     sortAndCheckTestResults(preparedResult, expectedResult);
 }
 
+static std::unique_ptr<Value> createQueryVector(const std::vector<double>& elements,
+    LogicalTypeID elementType) {
+    std::vector<std::unique_ptr<Value>> children;
+    for (const auto element : elements) {
+        switch (elementType) {
+        case LogicalTypeID::DOUBLE:
+            children.push_back(std::make_unique<Value>(element));
+            break;
+        case LogicalTypeID::FLOAT:
+            children.push_back(std::make_unique<Value>(static_cast<float>(element)));
+            break;
+        default:
+            children.push_back(std::make_unique<Value>(static_cast<int64_t>(element)));
+        }
+    }
+    return std::make_unique<Value>(LogicalType::LIST(LogicalType{elementType}),
+        std::move(children));
+}
+
+TEST_F(ApiTest, QueryVectorAsParameter) {
+#ifndef __STATIC_LINK_EXTENSION_TEST__
+    ASSERT_TRUE(conn->query(std::format("LOAD EXTENSION '{}'",
+                                TestHelper::appendLbugRootPath(
+                                    "extension/vector/build/libvector.lbug_extension")))
+                    ->isSuccess());
+#endif
+    for (const std::string type : {"FLOAT", "DOUBLE"}) {
+        const auto table = "T_" + type;
+        ASSERT_TRUE(conn->query(std::format("CREATE NODE TABLE {} (id INT64 PRIMARY KEY, v {}[3]);",
+                                    table, type))
+                        ->isSuccess());
+        ASSERT_TRUE(conn->query(std::format("UNWIND range(1, 50) AS i CREATE (:{} {{id: i, "
+                                            "v: [i % 7, i % 5, i / 10.0]}});",
+                                    table))
+                        ->isSuccess());
+        for (const std::string quantization : {"none", "sq8"}) {
+            const auto index = table + quantization;
+            ASSERT_TRUE(conn->query(std::format("CALL CREATE_VECTOR_INDEX('{}', '{}', 'v', "
+                                                "metric := 'l2', quantization := '{}');",
+                                        table, index, quantization))
+                            ->isSuccess());
+            const auto query = [&](const std::string& vector) {
+                return std::format("CALL QUERY_VECTOR_INDEX('{}', '{}', {}, 5) RETURN node.id, "
+                                   "distance ORDER BY distance, node.id;",
+                    table, index, vector);
+            };
+            auto prepared = conn->prepare(query("$q"));
+            ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+            // The same statement runs with different vectors.
+            for (const auto& elements :
+                std::vector<std::vector<double>>{{1, 2, 3}, {6, 0, 5}, {0, 0, 0}}) {
+                const auto expected = TestHelper::convertResultToString(
+                    *conn->query(query(std::format("[{:.1f}, {:.1f}, {:.1f}]", elements[0],
+                        elements[1], elements[2]))));
+                ASSERT_EQ(5, expected.size());
+                for (const auto elementType :
+                    {LogicalTypeID::DOUBLE, LogicalTypeID::FLOAT, LogicalTypeID::INT64}) {
+                    std::unordered_map<std::string, std::unique_ptr<Value>> params;
+                    params["q"] = createQueryVector(elements, elementType);
+                    auto result = conn->executeWithParams(prepared.get(), std::move(params));
+                    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+                    ASSERT_EQ(expected, TestHelper::convertResultToString(*result));
+                }
+            }
+            std::unordered_map<std::string, std::unique_ptr<Value>> params;
+            params["q"] = createQueryVector({1, 2}, LogicalTypeID::DOUBLE);
+            ASSERT_FALSE(conn->executeWithParams(prepared.get(), std::move(params))->isSuccess());
+        }
+    }
+}
+
 } // namespace testing
 } // namespace lbug

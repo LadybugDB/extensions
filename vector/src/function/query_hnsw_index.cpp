@@ -4,6 +4,7 @@
 #include "binder/binder.h"
 #include "binder/expression/expression_util.h"
 #include "binder/expression/literal_expression.h"
+#include "binder/expression/parameter_expression.h"
 #include "binder/query/reading_clause/bound_table_function_call.h"
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
@@ -192,9 +193,53 @@ static Value evaluateParamExpr(std::shared_ptr<Expression> paramExpression,
     return evaluator::ExpressionEvaluatorUtils::evaluateConstantExpression(kExpr, context);
 }
 
+// Reads a query vector that is given as a list of FLOATs or DOUBLEs. Going through the expression
+// evaluator copies such a list, one boxed value per element, several times.
+template<VectorElementType T>
+static std::optional<std::vector<T>> tryReadQueryVector(const Expression& queryExpression,
+    uint64_t dimension) {
+    if constexpr (std::floating_point<T>) {
+        const Value* value = nullptr;
+        if (queryExpression.expressionType == ExpressionType::PARAMETER) {
+            value = &queryExpression.constCast<ParameterExpression>().getValueRef();
+        } else if (queryExpression.expressionType == ExpressionType::LITERAL) {
+            value = &queryExpression.constCast<LiteralExpression>().getValueRef();
+        }
+        if (value == nullptr || value->isNull()) {
+            return std::nullopt;
+        }
+        // The binder has already cast a literal to an ARRAY.
+        const auto type = value->getDataType().getLogicalTypeID();
+        if ((type != LogicalTypeID::LIST && type != LogicalTypeID::ARRAY) ||
+            value->getChildrenSize() != dimension) {
+            return std::nullopt;
+        }
+        std::vector<T> queryVector(dimension);
+        for (auto i = 0u; i < dimension; i++) {
+            const auto& element = *NestedVal::getChildVal(value, i);
+            const auto elementType = element.getDataType().getLogicalTypeID();
+            if (element.isNull()) {
+                return std::nullopt;
+            }
+            if (elementType == LogicalTypeID::DOUBLE) {
+                queryVector[i] = static_cast<T>(element.getValue<double>());
+            } else if (elementType == LogicalTypeID::FLOAT) {
+                queryVector[i] = static_cast<T>(element.getValue<float>());
+            } else {
+                return std::nullopt;
+            }
+        }
+        return queryVector;
+    }
+    return std::nullopt;
+}
+
 template<typename T>
 static std::vector<T> getQueryVector(main::ClientContext* context,
     std::shared_ptr<Expression> queryExpression, const LogicalType& indexType, uint64_t dimension) {
+    if (auto queryVector = tryReadQueryVector<T>(*queryExpression, dimension)) {
+        return std::move(*queryVector);
+    }
     auto value = evaluateParamExpr(queryExpression, context,
         LogicalType::ARRAY(indexType.copy(), dimension));
     DASSERT(NestedVal::getChildVal(&value, 0)->getDataType() == indexType);

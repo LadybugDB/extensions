@@ -1,5 +1,6 @@
 add_library(lbug_hnsw_index
         OBJECT
+        float_distance.cpp
         hnsw_config.cpp
         hnsw_index.cpp
         hnsw_index_utils.cpp

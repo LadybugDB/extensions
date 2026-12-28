@@ -48,14 +48,18 @@ using max_node_priority_queue_t = std::priority_queue<NodeWithDistance,
 struct VisitedState {
     common::offset_t size;
     std::unique_ptr<uint8_t[]> visited;
+    // A search visits a small part of the table, so reset() clears only these.
+    std::vector<common::offset_t> visitedOffsets;
 
-    explicit VisitedState(common::offset_t size) : size{size} {
-        visited = std::make_unique<uint8_t[]>(size);
-        memset(visited.get(), 0, size);
+    explicit VisitedState(common::offset_t size)
+        : size{size}, visited{std::make_unique<uint8_t[]>(size)} {}
+
+    void reset() {
+        for (const auto offset : visitedOffsets) {
+            visited[offset] = 0;
+        }
+        visitedOffsets.clear();
     }
-
-    // NOLINTNEXTLINE(readability-make-member-function-const): Semantically non-const.
-    void reset() { memset(visited.get(), 0, size); }
     // Grow the bitmap so that `offset` is addressable. Preserves existing marks.
     void ensureCapacity(common::offset_t offset) {
         if (offset < size) {
@@ -81,10 +85,26 @@ struct VisitedState {
         }
         ensureCapacity(newSize - 1);
     }
-    // NOLINTNEXTLINE(readability-make-member-function-const): Semantically non-const.
     void add(common::offset_t offset) {
         ensureCapacity(offset);
-        visited[offset] = 1;
+        if (!visited[offset]) {
+            visited[offset] = 1;
+            visitedOffsets.push_back(offset);
+        }
+    }
+    // Marks the offsets and moves the new ones to the front. Returns the number of new ones. There
+    // is no branch on whether an offset is new, because the CPU cannot predict it. Does not grow,
+    // so all offsets have to be below the size.
+    uint64_t addAll(std::span<common::offset_t> offsets) {
+        uint64_t numNew = 0;
+        for (const auto offset : offsets) {
+            DASSERT(offset < size);
+            offsets[numNew] = offset;
+            numNew += visited[offset] == 0;
+            visited[offset] = 1;
+        }
+        visitedOffsets.insert(visitedOffsets.end(), offsets.begin(), offsets.begin() + numNew);
+        return numNew;
     }
     bool contains(common::offset_t offset) const {
         if (offset >= size) {
@@ -178,7 +198,7 @@ protected:
 struct InMemHNSWLayerInfo {
     common::offset_t numNodes;
     HNSWIndexEmbeddings* embeddings;
-    metric_func_t metricFunc;
+    batch_metric_func_t metricFunc;
     // The degree threshold of a node that will start to trigger shrinking during insertions. Thus,
     // it is also the max degree of a node in the graph before shrinking.
     int64_t degreeThresholdToShrink;
@@ -189,8 +209,8 @@ struct InMemHNSWLayerInfo {
     const NodeToHNSWGraphOffsetMap& offsetMap;
 
     InMemHNSWLayerInfo(common::offset_t numNodes, HNSWIndexEmbeddings* embeddings,
-        metric_func_t metricFunc, int64_t degreeThresholdToShrink, int64_t maxDegree, double alpha,
-        int64_t efc, const NodeToHNSWGraphOffsetMap& offsetMap)
+        batch_metric_func_t metricFunc, int64_t degreeThresholdToShrink, int64_t maxDegree,
+        double alpha, int64_t efc, const NodeToHNSWGraphOffsetMap& offsetMap)
         : numNodes{numNodes}, embeddings{embeddings}, metricFunc{std::move(metricFunc)},
           degreeThresholdToShrink{degreeThresholdToShrink}, maxDegree{maxDegree}, alpha{alpha},
           efc{efc}, offsetMap(offsetMap) {}
@@ -203,6 +223,9 @@ struct InMemHNSWLayerInfo {
     }
     std::vector<EmbeddingHandle> getEmbeddings(std::span<const common::offset_t> offsetsInGraph,
         GetEmbeddingsScanState& scanState) const;
+    void computeDistances(const EmbeddingHandle& embedding,
+        std::span<const common::offset_t> offsetsInGraph, GetEmbeddingsScanState& scanState,
+        std::vector<double>& distances) const;
 };
 
 class InMemHNSWLayer {
@@ -230,7 +253,7 @@ private:
         common::offset_t entryNode, common::length_t k, uint64_t configuredEf,
         VisitedState& visited, GetEmbeddingsScanState& scanState) const;
     static void shrinkForNode(const InMemHNSWLayerInfo& info, InMemHNSWGraph* graph,
-        common::offset_t nodeOffset, common::length_t numNbrs, GetEmbeddingsScanState& scanState);
+        common::offset_t nodeOffset, GetEmbeddingsScanState& scanState);
 
     void insertRel(common::offset_t srcNode, common::offset_t dstNode,
         GetEmbeddingsScanState& scanState);
