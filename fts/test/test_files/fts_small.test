@@ -426,3 +426,32 @@ two
 ---- 2
 one
 two
+
+-CASE NoProperties
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Note(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CREATE (:Note {id: 1, body: 'order 12345'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Note', 'idx', []);
+---- 1
+Index idx has been created.
+
+-CASE CountTermsArguments
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Note(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CREATE (:Note {id: 1, body: 'the running dogs run'}), (:Note {id: 2});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Note', 'idx', ['body']);
+---- ok
+-STATEMENT MATCH (d:Note) UNWIND _COUNT_TERMS([TOKENIZE(d.body, 'simple', '')], 'english', 'default_english_stopwords') AS t RETURN d.id, t.term, t.tf;
+---- 2
+1|dog|1
+1|run|2
+-STATEMENT RETURN _COUNT_TERMS(['dog'], 'none', 'default_english_stopwords');
+---- error(regex)
+Binder exception: .* has data type STRING\[\] but expected STRING\[\]\[\].*
+-STATEMENT RETURN _COUNT_TERMS([['dog']], 'none', 'Note');
+---- error
+Binder exception: Table Note is not a node table with a STRING primary key.

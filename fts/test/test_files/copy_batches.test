@@ -1,0 +1,24 @@
+-DATASET CSV empty
+-BUFFER_POOL_SIZE 1073741824
+
+--
+
+# The long words fill several batches, and all of them contain the word graph.
+-CASE CopyIntoIndexInSeveralBatches
+-LOAD_DYNAMIC_EXTENSION fts
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);
+---- ok
+-STATEMENT CREATE (:Doc {id: 0, body: 'graph'});
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'added', ['body'], stemmer := 'none', ignore_pattern := '[.]');
+---- ok
+-STATEMENT COPY Doc FROM (UNWIND range(1, 400) AS i RETURN i, 'graph ' + repeat('x', 100000) + CAST(i AS STRING));
+---- ok
+-STATEMENT CALL CREATE_FTS_INDEX('Doc', 'fresh', ['body'], stemmer := 'none', ignore_pattern := '[.]');
+---- ok
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'added', 'graph') WITH node.id AS id, score AS s CALL QUERY_FTS_INDEX('Doc', 'fresh', 'graph') WHERE node.id = id RETURN count(*), max(abs(score - s)) < 0.000001;
+---- 1
+401|True
+-STATEMENT CALL QUERY_FTS_INDEX('Doc', 'added', 'xxxxxxxxxx*7') RETURN count(*);
+---- 1
+40

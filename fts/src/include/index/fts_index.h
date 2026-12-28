@@ -4,6 +4,7 @@
 #include <unordered_map>
 
 #include "function/fts_config.h"
+#include "index/doc_batch.h"
 #include "index/fts_internal_table_info.h"
 #include "storage/index/index.h"
 
@@ -91,14 +92,17 @@ private:
     common::nodeID_t insertToDocTable(transaction::Transaction* transaction,
         FTSInsertState& ftsInsertState, common::nodeID_t insertedNodeID, uint64_t docLen) const;
 
+    // Empties the batch.
+    void insertBatch(transaction::Transaction* transaction, DocBatch& batch,
+        FTSInsertState& ftsInsertState);
+
     void insertToTermsTable(transaction::Transaction* transaction,
-        std::unordered_map<std::string, TermInfo>& tfCollection,
+        std::unordered_map<std::string, DocBatch::Term>& terms,
         FTSInsertState& ftsInsertState) const;
 
     void insertToAppearsInTable(transaction::Transaction* transaction,
-        const std::unordered_map<std::string, TermInfo>& tfCollection,
-        FTSInsertState& ftsInsertState, common::nodeID_t docID,
-        common::table_id_t termsTableID) const;
+        const std::vector<DocBatch::TermFrequency>& terms, FTSInsertState& ftsInsertState,
+        common::nodeID_t docID, common::table_id_t termsTableID) const;
 
     bool containsDoc(transaction::Transaction* transaction, FTSDeleteState& deleteState,
         common::nodeID_t nodeID) const;

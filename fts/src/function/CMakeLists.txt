@@ -1,5 +1,6 @@
 add_library(lbug_fts_function
         OBJECT
+        count_terms.cpp
         create_fts_index.cpp
         drop_fts_index.cpp
         fts_config.cpp

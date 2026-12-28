@@ -75,11 +75,10 @@ std::unique_ptr<Index::InsertState> FTSIndex::initInsertState(main::ClientContex
 }
 
 static std::vector<std::string> getTerms(Transaction* transaction, FTSConfig& config,
-    NodeTable* stopWordsTable, const std::vector<ValueVector*>& indexVectors, sel_t selIdx,
-    MemoryManager* mm) {
+    const RE2& ignorePattern, NodeTable* stopWordsTable,
+    const std::vector<ValueVector*>& indexVectors, sel_t selIdx, MemoryManager* mm) {
     std::string content;
     std::vector<std::string> terms;
-    RE2 regexPattern{config.ignorePattern};
     for (auto indexVector : indexVectors) {
         auto& indexSelVector = indexVector->state->getSelVector();
         DASSERT(selIdx < indexSelVector.getSelSize());
@@ -88,7 +87,7 @@ static std::vector<std::string> getTerms(Transaction* transaction, FTSConfig& co
             continue;
         }
         content = indexVector->getValue<string_t>(indexPos).getAsString();
-        FTSUtils::normalizeQuery(content, regexPattern);
+        FTSUtils::normalizeQuery(content, ignorePattern);
         auto termsInContent = FTSUtils::tokenizeString(content, config);
         termsInContent = FTSUtils::stemTerms(termsInContent, config, mm, stopWordsTable,
             transaction, true /* isConjunctive */, false /* isQuery */);
@@ -108,43 +107,72 @@ struct DocInfo {
     std::unordered_map<std::string, TermInfo> termInfos;
     uint64_t docLen;
 
-    DocInfo(Transaction* transaction, FTSConfig& config, NodeTable* stopWordsTable,
-        const std::vector<ValueVector*>& indexVectors, sel_t selIdx, MemoryManager* mm);
+    DocInfo(Transaction* transaction, FTSConfig& config, const RE2& ignorePattern,
+        NodeTable* stopWordsTable, const std::vector<ValueVector*>& indexVectors, sel_t selIdx,
+        MemoryManager* mm);
 };
 
-DocInfo::DocInfo(Transaction* transaction, FTSConfig& config, NodeTable* stopWordsTable,
-    const std::vector<ValueVector*>& indexVectors, sel_t selIdx, MemoryManager* mm) {
-    auto terms = getTerms(transaction, config, stopWordsTable, indexVectors, selIdx, mm);
+DocInfo::DocInfo(Transaction* transaction, FTSConfig& config, const RE2& ignorePattern,
+    NodeTable* stopWordsTable, const std::vector<ValueVector*>& indexVectors, sel_t selIdx,
+    MemoryManager* mm) {
+    auto terms =
+        getTerms(transaction, config, ignorePattern, stopWordsTable, indexVectors, selIdx, mm);
     for (auto& term : terms) {
         termInfos[term].tf++;
     }
     docLen = terms.size();
 }
 
+void DocBatch::add(nodeID_t nodeID, const DocInfo& docInfo) {
+    numIndexedNodes = std::max(numIndexedNodes, nodeID.offset + 1);
+    if (docInfo.termInfos.empty()) {
+        return;
+    }
+    docs.push_back({nodeID, docInfo.docLen, {}});
+    auto& docTerms = docs.back().terms;
+    docTerms.reserve(docInfo.termInfos.size());
+    for (auto& [text, termInfo] : docInfo.termInfos) {
+        auto [it, isNewTerm] = terms.try_emplace(text);
+        if (isNewTerm) {
+            numBytes += sizeof(*it) + text.size();
+        }
+        auto& term = it->second;
+        term.numDocs++;
+        docTerms.push_back({&term, termInfo.tf});
+    }
+    numBytes += docTerms.size() * sizeof(TermFrequency);
+}
+
 void FTSIndex::insert(Transaction* transaction, const ValueVector& nodeIDVector,
     const std::vector<ValueVector*>& indexVectors, InsertState& insertState) {
-    auto totalInsertedDocLen = 0u;
-    idx_t numInsertedDocs = 0;
-    offset_t numCheckpointedNodes = 0;
     auto& ftsInsertState = insertState.cast<FTSInsertState>();
+    const RE2 ignorePattern{config.ignorePattern};
+    DocBatch batch;
     for (auto i = 0u; i < nodeIDVector.state->getSelSize(); i++) {
         auto pos = nodeIDVector.state->getSelVector()[i];
         auto insertedNodeID = nodeIDVector.getValue<nodeID_t>(pos);
-        numCheckpointedNodes = std::max(numCheckpointedNodes, insertedNodeID.offset + 1);
-        DocInfo docInfo{transaction, config, internalTableInfo.stopWordsTable, indexVectors, i,
-            ftsInsertState.updateVectors.mm};
-        if (docInfo.termInfos.size() == 0) {
-            continue;
+        batch.add(insertedNodeID,
+            DocInfo{transaction, config, ignorePattern, internalTableInfo.stopWordsTable,
+                indexVectors, i, ftsInsertState.updateVectors.mm});
+        if (batch.isFull()) {
+            insertBatch(transaction, batch, ftsInsertState);
         }
-        auto insertedDocID =
-            insertToDocTable(transaction, ftsInsertState, insertedNodeID, docInfo.docLen);
-        totalInsertedDocLen += docInfo.docLen;
-        numInsertedDocs++;
-        insertToTermsTable(transaction, docInfo.termInfos, ftsInsertState);
-        insertToAppearsInTable(transaction, docInfo.termInfos, ftsInsertState, insertedDocID,
-            internalTableInfo.termsTable->getTableID());
     }
-    updateStats(transaction, numInsertedDocs, totalInsertedDocLen, numCheckpointedNodes);
+    insertBatch(transaction, batch, ftsInsertState);
+}
+
+void FTSIndex::insertBatch(Transaction* transaction, DocBatch& batch,
+    FTSInsertState& ftsInsertState) {
+    uint64_t totalDocLen = 0;
+    insertToTermsTable(transaction, batch.terms, ftsInsertState);
+    for (auto& doc : batch.docs) {
+        const auto docID = insertToDocTable(transaction, ftsInsertState, doc.nodeID, doc.len);
+        insertToAppearsInTable(transaction, doc.terms, ftsInsertState, docID,
+            internalTableInfo.termsTable->getTableID());
+        totalDocLen += doc.len;
+    }
+    updateStats(transaction, batch.docs.size(), totalDocLen, batch.numIndexedNodes);
+    batch = DocBatch{};
 }
 
 std::unique_ptr<Index::UpdateState> FTSIndex::initUpdateState(main::ClientContext* context,
@@ -186,6 +214,7 @@ void FTSIndex::delete_(Transaction* transaction, const ValueVector& nodeIDVector
     const auto numIndexedNodes = getNumIndexedNodes(transaction);
     uint64_t totalDeletedDocLen = 0;
     idx_t numDeletedDocs = 0;
+    const RE2 ignorePattern{config.ignorePattern};
     for (auto i = 0u; i < nodeIDVector.state->getSelSize(); i++) {
         auto pos = nodeIDVector.state->getSelVector()[i];
         auto deletedNodeID = nodeIDVector.getValue<nodeID_t>(pos);
@@ -199,7 +228,7 @@ void FTSIndex::delete_(Transaction* transaction, const ValueVector& nodeIDVector
         internalTableInfo.table->initScanState(transaction,
             *ftsDeleteState.indexTableState.scanState, deletedNodeID.tableID, deletedNodeID.offset);
         internalTableInfo.table->lookup(transaction, *ftsDeleteState.indexTableState.scanState);
-        DocInfo docInfo{transaction, config, internalTableInfo.stopWordsTable,
+        DocInfo docInfo{transaction, config, ignorePattern, internalTableInfo.stopWordsTable,
             ftsDeleteState.indexTableState.indexVectors, 0, ftsDeleteState.updateVectors.mm};
         if (docInfo.termInfos.size() == 0) {
             continue;
@@ -292,6 +321,10 @@ void FTSIndex::finalize(main::ClientContext* context) {
     IndexTableState indexTableState{MemoryManager::Get(*context), transaction, internalTableInfo,
         indexInfo.columnIDs, idVector, dataChunk};
     internalID_t insertedNodeID = {INVALID_OFFSET, internalTableInfo.table->getTableID()};
+    const auto insertState = initInsertState(context, [](offset_t) { return true; });
+    auto& ftsInsertState = insertState->cast<FTSInsertState>();
+    const RE2 ignorePattern{config.ignorePattern};
+    DocBatch batch;
     for (auto offset = numCheckpointedNodes; offset < numTotalRows; offset++) {
         insertedNodeID.offset = offset;
         idVector.setValue(0, insertedNodeID);
@@ -301,9 +334,14 @@ void FTSIndex::finalize(main::ClientContext* context) {
         if (!internalTableInfo.table->lookup(transaction, *indexTableState.scanState)) {
             continue;
         }
-        auto insertState = initInsertState(context, [](offset_t) { return true; });
-        insert(transaction, idVector, indexTableState.indexVectors, *insertState);
+        batch.add(insertedNodeID,
+            DocInfo{transaction, config, ignorePattern, internalTableInfo.stopWordsTable,
+                indexTableState.indexVectors, 0 /* selIdx */, ftsInsertState.updateVectors.mm});
+        if (batch.isFull()) {
+            insertBatch(transaction, batch, ftsInsertState);
+        }
     }
+    insertBatch(transaction, batch, ftsInsertState);
 }
 
 void FTSIndex::checkpoint(main::ClientContext* context, storage::PageAllocator& pageAllocator,
@@ -337,11 +375,12 @@ nodeID_t FTSIndex::insertToDocTable(Transaction* transaction, FTSInsertState& in
 }
 
 void FTSIndex::insertToTermsTable(Transaction* transaction,
-    std::unordered_map<std::string, TermInfo>& tfCollection, FTSInsertState& ftsInsertState) const {
+    std::unordered_map<std::string, DocBatch::Term>& terms, FTSInsertState& ftsInsertState) const {
     auto termsTable = internalTableInfo.termsTable;
     internalID_t termNodeID{INVALID_OFFSET, termsTable->getTableID()};
-    for (auto& [term, termInfo] : tfCollection) {
-        auto& termPKVector = ftsInsertState.updateVectors.stringPKVector;
+    auto& termPKVector = ftsInsertState.updateVectors.stringPKVector;
+    termPKVector.resetAuxiliaryBuffer();
+    for (auto& [term, termInfo] : terms) {
         termPKVector.setValue(0, term);
         // If the term already exists in the terms table, we update the df. Otherwise, we
         // insert a new term entry to the terms table.
@@ -354,11 +393,11 @@ void FTSIndex::insertToTermsTable(Transaction* transaction,
                 ftsInsertState.termsTableState.termsTableScanState, termNodeID.tableID,
                 termNodeID.offset);
             termsTable->lookup(transaction, ftsInsertState.termsTableState.termsTableScanState);
-            dfVector.setValue(0, dfVector.getValue<uint64_t>(0) + 1);
+            dfVector.setValue(0, dfVector.getValue<uint64_t>(0) + termInfo.numDocs);
             termsTable->update(transaction, ftsInsertState.termsTableState.termsTableUpdateState);
             termInfo.offset = termNodeID.offset;
         } else {
-            dfVector.setValue<uint64_t>(0, 1);
+            dfVector.setValue<uint64_t>(0, termInfo.numDocs);
             termsTable->insert(transaction, ftsInsertState.termsTableInsertState);
             termInfo.offset = termIDVector.getValue<nodeID_t>(0).offset;
         }
@@ -366,13 +405,12 @@ void FTSIndex::insertToTermsTable(Transaction* transaction,
 }
 
 void FTSIndex::insertToAppearsInTable(Transaction* transaction,
-    const std::unordered_map<std::string, TermInfo>& tfCollection, FTSInsertState& ftsInsertState,
+    const std::vector<DocBatch::TermFrequency>& terms, FTSInsertState& ftsInsertState,
     nodeID_t docID, table_id_t termsTableID) const {
     ftsInsertState.updateVectors.dstIDVector.setValue(0, docID);
-    for (auto& [term, termInfo] : tfCollection) {
-        ftsInsertState.updateVectors.srcIDVector.setValue(0,
-            nodeID_t{termInfo.offset, termsTableID});
-        ftsInsertState.updateVectors.uint64PropVector.setValue(0, termInfo.tf);
+    for (auto& [term, tf] : terms) {
+        ftsInsertState.updateVectors.srcIDVector.setValue(0, nodeID_t{term->offset, termsTableID});
+        ftsInsertState.updateVectors.uint64PropVector.setValue(0, tf);
         internalTableInfo.appearsInfoTable->insert(transaction,
             ftsInsertState.appearsInTableInsertState);
     }
